@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,8 +46,10 @@ public class ModelProviderHandler {
         // Claude models with 1M context (base IDs)
         MODEL_CONTEXT_LIMITS.put("claude-fable-5-2", 200_000);
         MODEL_CONTEXT_LIMITS.put("claude-fable-5-1", 200_000);
+        MODEL_CONTEXT_LIMITS.put("claude-opus-5-6", 200_000);
         MODEL_CONTEXT_LIMITS.put("claude-opus-5-5", 200_000);
         MODEL_CONTEXT_LIMITS.put("claude-opus-5", 200_000);
+        MODEL_CONTEXT_LIMITS.put("claude-sonnet-5-6", 200_000);
         MODEL_CONTEXT_LIMITS.put("claude-sonnet-5-5", 200_000);
         MODEL_CONTEXT_LIMITS.put("claude-sonnet-5", 200_000);
         MODEL_CONTEXT_LIMITS.put("claude-sonnet-4-7", 200_000);
@@ -57,8 +60,10 @@ public class ModelProviderHandler {
         // Claude models with [1m] suffix - 1M context
         MODEL_CONTEXT_LIMITS.put("claude-fable-5-2[1m]", 1_000_000);
         MODEL_CONTEXT_LIMITS.put("claude-fable-5-1[1m]", 1_000_000);
+        MODEL_CONTEXT_LIMITS.put("claude-opus-5-6[1m]", 1_000_000);
         MODEL_CONTEXT_LIMITS.put("claude-opus-5-5[1m]", 1_000_000);
         MODEL_CONTEXT_LIMITS.put("claude-opus-5[1m]", 1_000_000);
+        MODEL_CONTEXT_LIMITS.put("claude-sonnet-5-6[1m]", 1_000_000);
         MODEL_CONTEXT_LIMITS.put("claude-sonnet-5-5[1m]", 1_000_000);
         MODEL_CONTEXT_LIMITS.put("claude-sonnet-5[1m]", 1_000_000);
         MODEL_CONTEXT_LIMITS.put("claude-sonnet-4-7[1m]", 1_000_000);
@@ -309,13 +314,14 @@ public class ModelProviderHandler {
     }
 
     /**
-     * Resolve the authoritative model before processing a frontend model command.
+     * Resolve the model currently held by the conversation.
      * A restored session may already own the saved model while the handler context
      * still contains its startup default, so session state takes precedence.
      */
-    static String resolveCurrentSessionModel(HandlerContext context) {
-        if (context != null && context.getSession() != null) {
-            String sessionModel = context.getSession().getModel();
+    public static String resolveCurrentSessionModel(HandlerContext context) {
+        var session = context == null ? null : context.getSession();
+        if (session != null) {
+            String sessionModel = session.getModel();
             if (sessionModel != null && !sessionModel.isEmpty()) {
                 return sessionModel;
             }
@@ -375,17 +381,32 @@ public class ModelProviderHandler {
     }
 
     public void handleSetClaudeUltracode(String content) {
+        applyBooleanSessionSetting(content, "claudeUltracode", "Claude ultracode",
+                enabled -> context.getSession().setClaudeUltracode(enabled));
+    }
+
+    public void handleSetGeminiSandbox(String content) {
+        applyBooleanSessionSetting(content, "geminiSandbox", "Gemini sandbox",
+                enabled -> context.getSession().setGeminiSandbox(enabled));
+    }
+
+    private void applyBooleanSessionSetting(
+            String content,
+            String fieldName,
+            String settingLabel,
+            Consumer<Boolean> setter
+    ) {
         try {
             var value = com.google.gson.JsonParser.parseString(content);
             if (value.isJsonObject()) {
-                value = value.getAsJsonObject().get("claudeUltracode");
+                value = value.getAsJsonObject().get(fieldName);
             }
             if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean()
                     && context.getSession() != null) {
-                context.getSession().setClaudeUltracode(value.getAsBoolean());
+                setter.accept(value.getAsBoolean());
             }
         } catch (Exception e) {
-            LOG.warn("[ModelProviderHandler] Invalid Claude ultracode setting", e);
+            LOG.warn("[ModelProviderHandler] Invalid " + settingLabel + " setting", e);
         }
     }
 
@@ -433,21 +454,9 @@ public class ModelProviderHandler {
             var commands = SlashCommandRegistry.getCommands(provider, finalCwd, currentFilePath);
             String json = SlashCommandRegistry.toJson(commands);
 
-            final String codexJson;
-            if ("codex".equalsIgnoreCase(provider)) {
-                var codexSkills = SlashCommandRegistry.getCodexSkills(finalCwd);
-                codexJson = SlashCommandRegistry.toJson(codexSkills);
-                LOG.info("[ModelProviderHandler] Codex skills refreshed: " + codexSkills.size() + " skills");
-            } else {
-                codexJson = null;
-            }
-
             ApplicationManager.getApplication().invokeLater(() -> {
                 try {
                     context.callJavaScript("updateSlashCommands", context.escapeJs(json));
-                    if (codexJson != null) {
-                        context.callJavaScript("window.updateDollarCommands", context.escapeJs(codexJson));
-                    }
                 } catch (Exception e) {
                     LOG.warn("[ModelProviderHandler] Failed to refresh slash commands: " + e.getMessage());
                 }

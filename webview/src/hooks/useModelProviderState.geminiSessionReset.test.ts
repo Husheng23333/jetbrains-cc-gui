@@ -75,11 +75,11 @@ describe('useModelProviderState gemini conversation continuity on model change (
     const { result } = setup();
     (window.sendToJava as ReturnType<typeof vi.fn>).mockClear();
 
-    selectModel(result, 'claude-sonnet-5');
+    selectModel(result, 'claude-sonnet-5-6');
 
     expect(window.sendToJava).toHaveBeenCalledTimes(1);
     expect(window.sendToJava).toHaveBeenCalledWith(
-      expect.stringMatching(/^set_model:claude-sonnet-5(\[1m\])?$/)
+      expect.stringMatching(/^set_model:claude-sonnet-5-6(\[1m\])?$/)
     );
   });
 
@@ -146,11 +146,11 @@ describe('useModelProviderState gemini model wiring (Story 1.4 review)', () => {
   it('provider switch to gemini re-points set_model away from a picked claude slug', () => {
     const { result } = setup();
 
-    selectModel(result, 'claude-sonnet-5');
+    selectModel(result, 'claude-sonnet-5-6');
     // The claude pick carries the optional [1m] long-context suffix; only its
     // presence matters here — the test's subject is what the SWITCH sends.
     expect(window.sendToJava).toHaveBeenCalledWith(
-      expect.stringMatching(/^set_model:claude-sonnet-5(\[1m\])?$/)
+      expect.stringMatching(/^set_model:claude-sonnet-5-6(\[1m\])?$/)
     );
 
     act(() => {
@@ -161,7 +161,8 @@ describe('useModelProviderState gemini model wiring (Story 1.4 review)', () => {
     // The LAST set_model must carry the gemini slot ('auto' until the user
     // picks) — a claude slug forwarded to the agy CLI would be a
     // wrong-vendor model.
-    expect(window.sendToJava).toHaveBeenLastCalledWith('set_model:auto');
+    expect(window.sendToJava).toHaveBeenCalledWith('set_model:auto');
+    expect(window.sendToJava).toHaveBeenCalledWith('set_gemini_sandbox:false');
     const setModelCalls = (window.sendToJava as ReturnType<typeof vi.fn>).mock.calls.filter(
       ([event]) => typeof event === 'string' && event.startsWith('set_model:')
     );

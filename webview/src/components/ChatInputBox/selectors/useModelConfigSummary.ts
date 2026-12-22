@@ -34,12 +34,9 @@ export const useCurrentModel = (
   currentProvider: string,
 ) => {
   const strippedValue = strip1MContextSuffix(selectedModel);
-  const customModelIds = new Set(models.filter((model) => model.isCustom).map((model) => model.id));
-  const normalizedValue = currentProvider === 'claude'
-    ? normalizeClaudeModelId(strippedValue, customModelIds)
-    : strippedValue;
-  return models.find((model) => model.id === normalizedValue)
-    || models.find((model) => model.id === strippedValue)
+  const normalizedValue = currentProvider === 'claude' ? normalizeClaudeModelId(strippedValue) : strippedValue;
+  return models.find((model) => model.id === strippedValue)
+    || models.find((model) => model.id === normalizedValue)
     || (strippedValue
       ? { id: strippedValue, label: strippedValue } as ModelInfo
       : models[0]);
@@ -105,6 +102,8 @@ interface UseModelConfigSummaryInput {
   longContextEnabled: boolean;
   claudeUltracode: boolean;
   showUltracode: boolean;
+  geminiSandbox?: boolean;
+  showGeminiSandbox?: boolean;
   codexFastMode: CodexFastMode;
   dshPreset: string;
   ompApprovalMode: OmpApprovalMode;
@@ -129,6 +128,8 @@ export const useModelConfigSummary = ({
   longContextEnabled,
   claudeUltracode,
   showUltracode,
+  geminiSandbox = false,
+  showGeminiSandbox = false,
   codexFastMode,
   dshPreset,
   ompApprovalMode,
@@ -166,6 +167,7 @@ export const useModelConfigSummary = ({
     modelLabel,
     show1MContext ? t('models.longContext.label', { defaultValue: '1M' }) : '',
     showUltracode && claudeUltracode ? t('modelConfig.ultracode.label', { defaultValue: 'Ultracode' }) : '',
+    showGeminiSandbox && geminiSandbox ? t('modelConfig.geminiSandbox.label', { defaultValue: 'Sandbox' }) : '',
     showEffortRow ? effortLabel : '',
     showSpeed && codexFastMode === 'fast' ? speedLabel : '',
     showPreset && dshPreset ? dshPresetLabel : '',

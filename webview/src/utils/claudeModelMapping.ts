@@ -13,14 +13,37 @@ export interface ClaudeModelMapping {
   haikuName?: string;
   sonnetName?: string;
   opusName?: string;
+  /** Raw CLAUDE_CODE_MODEL_CAPABILITIES env value: `<model>=<caps>;...`. */
+  modelCapabilities?: string;
   [key: string]: string | undefined;
 }
 
 let sessionModelMapping: ClaudeModelMapping | null = null;
+// Capabilities are unknown until a supplier confirms them for this binding.
+let sessionMappingPending = true;
+const pendingListeners = new Set<() => void>();
+
+/** A bound supplier's capabilities are provisional until its reply arrives. */
+export function getClaudeModelMappingPending(): boolean {
+  return sessionMappingPending;
+}
+
+export function subscribeClaudeModelMappingPending(listener: () => void): () => void {
+  pendingListeners.add(listener);
+  return () => pendingListeners.delete(listener);
+}
+
+export function setSessionClaudeModelMappingPending(pending: boolean): void {
+  if (sessionMappingPending === pending) return;
+  sessionMappingPending = pending;
+  for (const listener of pendingListeners) listener();
+}
 
 /** The active conversation's display mapping stays local to its webview. */
 export function setSessionClaudeModelMapping(mapping: ClaudeModelMapping | null): void {
   sessionModelMapping = mapping;
+  // Clearing means rebinding; only a confirmed reply may settle the mapping.
+  setSessionClaudeModelMappingPending(mapping === null);
   window.dispatchEvent(new CustomEvent('localStorageChange', { detail: { key: STORAGE_KEYS.CLAUDE_MODEL_MAPPING } }));
 }
 
@@ -34,6 +57,7 @@ export function parseClaudeModelMappingEnv(raw: unknown): ClaudeModelMapping {
     }
   };
   copy('main', 'ANTHROPIC_MODEL');
+  copy('modelCapabilities', 'CLAUDE_CODE_MODEL_CAPABILITIES');
   for (const role of ['sonnet', 'opus', 'fable', 'haiku']) {
     const envKey = `ANTHROPIC_DEFAULT_${role.toUpperCase()}_MODEL`;
     copy(role, envKey);
@@ -89,10 +113,12 @@ const MODEL_KEY_MAP: Record<string, string> = {
   'claude-fable-5-2': 'fable',
   'claude-fable-5-1': 'fable',
   'claude-fable-5': 'fable',
+  'claude-sonnet-5-6': 'sonnet',
   'claude-sonnet-5-5': 'sonnet',
   'claude-sonnet-5': 'sonnet',
   'claude-sonnet-4-7': 'sonnet',
   'claude-sonnet-4-6': 'sonnet',
+  'claude-opus-5-6': 'opus',
   'claude-opus-5-5': 'opus',
   'claude-opus-5': 'opus',
   'claude-opus-4-8': 'opus',

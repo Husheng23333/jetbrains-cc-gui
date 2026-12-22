@@ -10,14 +10,16 @@ vi.mock('../MarkdownBlock', () => ({
   default: ({ content }: { content: string }) => <div data-testid="markdown-block">{content}</div>,
 }));
 
+vi.mock('./InlineActivity', () => ({
+  InlineActivity: ({ group }: { group: { blocks: unknown[] } }) => (
+    <div data-testid="inline-activity">{group.blocks.length}</div>
+  ),
+}));
+
 vi.mock('../toolBlocks', () => ({
-  ReadToolBlock: () => <div data-testid="read-tool-block">read</div>,
-  ReadToolGroupBlock: () => <div data-testid="read-tool-group-block">read-group</div>,
   EditToolBlock: () => <div data-testid="edit-tool-block">edit</div>,
   EditToolGroupBlock: () => <div data-testid="edit-tool-group-block">edit-group</div>,
   BashToolBlock: () => <div data-testid="bash-tool-block">bash</div>,
-  BashToolGroupBlock: () => <div data-testid="bash-tool-group-block">bash-group</div>,
-  SearchToolGroupBlock: () => <div data-testid="search-tool-group-block">search-group</div>,
   AgentGroupBlock: () => <div data-testid="agent-group-block">agent</div>,
 }));
 
@@ -113,7 +115,7 @@ it.each([false, true])('keeps commands in one batch across local computations wi
     { type: 'tool_use', id: 'second-command', name: 'bash', input: { command: 'git status --short' } },
   ] } };
   renderMessageItem(message, { currentProvider: 'codex', isLast: true, streamingActive });
-  expect(screen.getAllByTestId('bash-tool-group-block')).toHaveLength(1);
+  expect(screen.getByTestId('inline-activity').textContent).toBe('2');
   expect(screen.queryByTestId('bash-tool-block')).toBeNull();
   expect(screen.queryByTestId('content-block-tool_use')).toBeNull();
   expect(getContentBlocks(message)).toHaveLength(3);
@@ -222,7 +224,7 @@ describe('MessageItem native thinking visibility', () => {
       { type: 'thinking', thinking: '', native: true, status: 'completed' },
       { type: 'tool_use', id: 'second', name: 'bash', input: { command: 'second' } },
     ] } } }, { currentProvider: 'codex' });
-    expect(screen.getByTestId('bash-tool-group-block')).toBeTruthy();
+    expect(screen.getByTestId('inline-activity').textContent).toBe('2');
     expect(screen.queryByTestId('content-block-thinking')).toBeNull();
     expect(container.querySelectorAll('.content-block')).toHaveLength(1);
   });
@@ -234,7 +236,7 @@ describe('MessageItem native thinking visibility', () => {
       { type: 'tool_use', id: 'second', name: 'bash', input: { command: 'second' } },
     ] } } }, { currentProvider: 'codex' });
     expect(screen.getByTestId('content-block-thinking')).toBeTruthy();
-    expect(screen.getAllByTestId('bash-tool-block')).toHaveLength(2);
+    expect(screen.getAllByTestId('inline-activity')).toHaveLength(2);
     expect(container.querySelectorAll('.content-block')).toHaveLength(3);
   });
 
@@ -300,7 +302,7 @@ describe('MessageItem copy button visibility', () => {
 
     renderMessageItem(message);
 
-    expect(screen.getByTestId('bash-tool-block')).toBeTruthy();
+    expect(screen.getByTestId('inline-activity').textContent).toBe('1');
     expect(screen.queryByTestId('content-block-text')).toBeNull();
     expect(screen.queryByRole('button', { name: '复制消息' })).toBeNull();
   });
@@ -326,7 +328,7 @@ describe('MessageItem copy button visibility', () => {
 
     renderMessageItem(message);
 
-    expect(screen.getByTestId('bash-tool-block')).toBeTruthy();
+    expect(screen.getByTestId('inline-activity').textContent).toBe('1');
     expect(screen.getByTestId('content-block-text')).toBeTruthy();
     expect(screen.getByRole('button', { name: '复制消息' })).toBeTruthy();
   });
@@ -354,7 +356,7 @@ describe('MessageItem copy button visibility', () => {
 
     renderMessageItem(message);
 
-    expect(screen.getByTestId('bash-tool-group-block')).toBeTruthy();
+    expect(screen.getByTestId('inline-activity').textContent).toBe('2');
     expect(screen.queryAllByTestId('content-block-tool_use')).toHaveLength(0);
   });
   it('keeps the Agent block mounted when its tool id arrives later', () => {
@@ -744,5 +746,41 @@ describe('MessageItem thinking auto-collapse', () => {
         .querySelector('[data-testid="content-block-thinking"]')
         ?.getAttribute('data-thinking-expanded')
     ).toBe('true');
+  });
+});
+
+describe('steer badge renders from raw.steered on reload', () => {
+  // F-8: the history reload path stamps raw.steered only (no top-level steered),
+  // so the delivered badge must not disappear after a reload.
+  it('renders the delivered badge when only raw.steered is set (history reload)', () => {
+    const { container } = renderMessageItem({
+      type: 'user',
+      content: 'steered reloaded message',
+      timestamp: '2026-12-08T12:00:00.000Z',
+      raw: { steered: true, steerId: 'steer-1' } as any,
+    } as ClaudeMessage);
+
+    expect(container.querySelector('.message-steer-badge-delivered')).not.toBeNull();
+    cleanup();
+  });
+
+  it('labels a deferred steer as a separate turn', () => {
+    const { container } = renderMessageItem({
+      type: 'user', content: 'later', timestamp: '2026-12-08T12:00:00.000Z', steerDeferred: true,
+    });
+    expect(container.querySelectorAll('.message-steer-badge')).toHaveLength(1);
+    expect(container.querySelector('.message-steer-badge-deferred')).not.toBeNull();
+    cleanup();
+  });
+
+  it('does not render the delivered badge without steered', () => {
+    const { container } = renderMessageItem({
+      type: 'user',
+      content: 'plain message',
+      raw: {} as any,
+    } as ClaudeMessage);
+
+    expect(container.querySelector('.message-steer-badge-delivered')).toBeNull();
+    cleanup();
   });
 });

@@ -50,8 +50,8 @@ describe('codexCommandProvider', () => {
       { ...command, id: 'command:review' },
       { ...skill, id: 'skill:review-code' },
     ]);
-    expect(slashProvider).toHaveBeenNthCalledWith(1, 'review', signal);
-    expect(dollarProvider).toHaveBeenNthCalledWith(2, 'review', signal);
+    expect(slashProvider).toHaveBeenNthCalledWith(1, 'review', signal, undefined, false);
+    expect(dollarProvider).toHaveBeenNthCalledWith(2, 'review', signal, true);
   });
 
   it('keeps loading placeholders only when both sources have no candidates', async () => {

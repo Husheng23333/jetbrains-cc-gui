@@ -21,7 +21,8 @@ import {
 } from '../utils/linkifyCapabilities';
 import { useMermaidDiagrams } from './MarkdownBlock/useMermaidDiagrams';
 import { useMarkdownClickHandler } from './MarkdownBlock/useMarkdownClickHandler';
-import { ImagePreviewOverlay } from './MarkdownBlock/ImagePreviewOverlay';
+import { loadLocalImages, prepareLocalImages } from './MarkdownBlock/localImages';
+import { ImagePreviewOverlay } from './ImagePreviewOverlay';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
 import css from 'highlight.js/lib/languages/css';
@@ -640,6 +641,12 @@ function renderFullMarkdownHtml(
 
     decorateExistingAnchors(doc.body);
 
+    // Code and math stay LTR even inside an RTL block: operators, punctuation
+    // and diff markers must not mirror. The attribute (not just CSS) also makes
+    // the block's dir="auto" skip them, so a Persian sentence that opens with
+    // `npm install` or $x$ is still detected as RTL.
+    doc.querySelectorAll('pre, code, .katex').forEach((el) => el.setAttribute('dir', 'ltr'));
+
     pres.forEach((pre) => {
       const parent = pre.parentElement;
       if (parent && parent.classList.contains('code-block-wrapper')) {
@@ -673,6 +680,17 @@ function renderFullMarkdownHtml(
     });
 
     linkifyHtml(doc.body, linkifyCapabilities);
+    // A path or URL can start an RTL sentence. Keep authored link labels in the prose.
+    doc.querySelectorAll('a[data-linkify]').forEach((anchor) => {
+      if (anchor.textContent === anchor.getAttribute('href')) anchor.setAttribute('dir', 'ltr');
+    });
+
+    // One streaming block can contain several independent Markdown elements.
+    // Leave nested prose visible to dir=auto on its list item, quote or table
+    // so markers, borders and columns follow the first text inside them.
+    doc.body.querySelectorAll(':scope > :is(p, h1, h2, h3, h4, h5, h6), li, blockquote, table')
+      .forEach((el) => el.setAttribute('dir', 'auto'));
+    if (rawHtml.includes('<img')) prepareLocalImages(doc);
 
     return doc.body.innerHTML.trim();
   } catch (e) {
@@ -1000,6 +1018,13 @@ const BlockSection = memo(function BlockSection({
     [renderedSource, isStreamingTail, linkifyCapabilities, copySuccessText, copyCodeTitle],
   );
 
+  useEffect(() => {
+    // The streaming tail is rewritten on every chunk; read each image once it settles.
+    if (!isStreamingTail && html.includes('data-local-image=') && sectionRef.current) {
+      return loadLocalImages(sectionRef.current);
+    }
+  }, [html, isStreamingTail]);
+
   // Streaming selection preservation: when this block's HTML changes, its
   // innerHTML rewrite destroys the text nodes underneath an active selection.
   // Capture the selection as character offsets over the whole message
@@ -1071,6 +1096,10 @@ const BlockSection = memo(function BlockSection({
     <div
       ref={sectionRef}
       className="md-block"
+      // Each top-level block picks its base direction from its first strong
+      // character, so an RTL paragraph lines up correctly inside an otherwise
+      // LTR conversation (issue #2122). Code blocks opt back into LTR below.
+      dir="auto"
       onClick={copyLatestCode}
       onKeyDown={copyLatestCode}
       dangerouslySetInnerHTML={{ __html: html }}
@@ -1166,6 +1195,7 @@ const MarkdownBlock = ({ content = '', isStreaming = false }: MarkdownBlockProps
       {previewSrc && (
         <ImagePreviewOverlay
           src={previewSrc}
+          dialogTitle={t('chat.imagePreview')}
           closeTitle={t('chat.closePreview')}
           onClose={() => setPreviewSrc(null)}
         />

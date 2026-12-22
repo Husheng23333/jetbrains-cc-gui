@@ -31,6 +31,20 @@ public class GeminiCliBridgeTest {
     }
 
     @Test
+    public void permissionModeSwitchStatusesAreMappedWithoutTreatingDeferredAsFailure() {
+        assertEquals(GeminiCliBridge.PermissionModeSwitchResult.APPLIED,
+                GeminiCliBridge.PermissionModeSwitchResult.fromProtocolStatus("applied"));
+        assertEquals(GeminiCliBridge.PermissionModeSwitchResult.DEFERRED_UNTIL_NEXT_TURN,
+                GeminiCliBridge.PermissionModeSwitchResult.fromProtocolStatus("deferred-until-next-turn"));
+        assertEquals(GeminiCliBridge.PermissionModeSwitchResult.DEFERRED_UNTIL_SESSION_READY,
+                GeminiCliBridge.PermissionModeSwitchResult.fromProtocolStatus("deferred-until-session-ready"));
+        assertEquals(GeminiCliBridge.PermissionModeSwitchResult.NOT_APPLIED,
+                GeminiCliBridge.PermissionModeSwitchResult.fromProtocolStatus("not-applied"));
+        assertEquals(GeminiCliBridge.PermissionModeSwitchResult.FAILED,
+                GeminiCliBridge.PermissionModeSwitchResult.fromProtocolStatus("unknown"));
+    }
+
+    @Test
     public void stdinEnvKeyMatchesNodeStdinUtilsMap() {
         GeminiCliBridge bridge = new GeminiCliBridge();
         // ai-bridge/utils/stdin-utils.js STDIN_ENV_BY_PROVIDER.gemini
@@ -267,6 +281,7 @@ public class GeminiCliBridgeTest {
                     "GEMINI_IDLE_REAP_MINUTES must be forwarded on every send (story 1.10 Task 2)",
                     env.containsKey("GEMINI_IDLE_REAP_MINUTES"));
             assertEquals("30", env.get("GEMINI_IDLE_REAP_MINUTES"));
+            assertEquals("true", env.get(GeminiCliBridge.AGY_DISABLE_AUTO_UPDATE_ENV));
         } finally {
             if (originalHomeDir != null) {
                 homeField.set(null, originalHomeDir);
@@ -301,5 +316,24 @@ public class GeminiCliBridgeTest {
                 homeField.set(null, originalHomeDir);
             }
         }
+    }
+
+    @Test
+    public void buildDaemonSendPayloadCarriesRuntimeEpochAndEnv() {
+        GeminiCliBridge bridge = new GeminiCliBridge();
+        bridge.setSessionId("tab-session-42");
+
+        com.google.gson.JsonObject payload = GeminiCliBridge.buildCliStdinPayload(
+                "hello", "conv-9", "/proj/base", "gemini-4-neon-high", "",
+                java.util.Collections.emptyList(), "acceptEdits", null, true, "/outside/path");
+        bridge.addDaemonSendParameters(payload, "ch-1", "epoch-42");
+
+        assertEquals("epoch-42", payload.get("runtimeSessionEpoch").getAsString());
+        assertEquals("conv-9", payload.get("sessionId").getAsString());
+        assertEquals("/proj/base", payload.get("cwd").getAsString());
+        assertEquals("/outside/path", payload.get("requestedCwd").getAsString());
+        assertEquals("acceptEdits", payload.get("permissionMode").getAsString());
+        assertTrue(payload.has("env"));
+        assertTrue(payload.getAsJsonObject("env").has("GEMINI_IDLE_REAP_MINUTES"));
     }
 }

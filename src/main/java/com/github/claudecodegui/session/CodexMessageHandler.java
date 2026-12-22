@@ -12,6 +12,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.intellij.openapi.diagnostic.Logger;
 
 import java.util.HashMap;
@@ -60,8 +61,10 @@ public class CodexMessageHandler implements MessageCallback {
      */
     private final MessageMerger messageMerger = new MessageMerger();
 
-    /** Stable native item id to the message already materialized in the session. */
-    private final Map<String, Message> nativeItemMessages = new HashMap<>();
+    /** Deltas before an adopted draft belong to the bubble, not the native item's snapshots. */
+    private record NativeItem(Message message, int prefixSize) {}
+
+    private final Map<String, NativeItem> nativeItemMessages = new HashMap<>();
 
     /**
      * assistant content.
@@ -83,6 +86,8 @@ public class CodexMessageHandler implements MessageCallback {
     private boolean streamEndedThisTurn = false;
 
     private com.google.gson.JsonObject currentTurnContextUsage;
+    private boolean awaitingFirstAssistant = true;
+    private JsonObject pendingTurnUsage;
 
     /** Running whole-turn total of per-step [USAGE] markers, and the message showing it. */
     private final TurnUsageAccumulator stepTurnUsage = new TurnUsageAccumulator();
@@ -171,6 +176,8 @@ public class CodexMessageHandler implements MessageCallback {
                 } else {
                     handleUsageMessage(content);
                 }
+            } else if ("context_usage".equals(type) && "gemini".equals(state.getProvider())) {
+                handleGeminiContextUsage(content);
             } else if ("event_msg".equals(type)) {
                 handleEventMessage(content);
             } else if ("stream_start".equals(type)) {
@@ -234,6 +241,7 @@ public class CodexMessageHandler implements MessageCallback {
             // Startup and writer errors must end that wait too.
             this.callbackHandler.notifyStreamEnd();
             callbackHandler.notifyMessageUpdate(state.getMessages());
+            currentTurnContextUsage = null;
             resetStreamingAccumulator();
             // Controls already report the error in the transcript; a state error would also trigger a toast.
             this.callbackHandler.notifyStateChange(this.state.isBusy(), this.state.isLoading(),
@@ -284,6 +292,7 @@ public class CodexMessageHandler implements MessageCallback {
                         + state.getMessages().size());
             }
 
+            currentTurnContextUsage = null;
             resetStreamingAccumulator();
             callbackHandler.notifyStateChange(state.isBusy(), state.isLoading(), state.getError());
         }
@@ -399,45 +408,89 @@ public class CodexMessageHandler implements MessageCallback {
                 LOG.debug("Codex assistant message filtered out");
                 return;
             }
-
             String nativeItemId = nativeItemId(parsed.raw);
-            Message existingNativeMessage = nativeItemId == null
-                    ? null : nativeItemMessages.get(nativeItemId);
-            if (existingNativeMessage != null) {
-                if (isAuthoritativeSnapshot(parsed.raw)) {
-                    existingNativeMessage.content = parsed.content;
-                    existingNativeMessage.raw = parsed.raw;
-                } else {
-                    existingNativeMessage.content = parsed.content;
-                    existingNativeMessage.raw = messageMerger.mergeAssistantMessage(
-                            existingNativeMessage.raw, parsed.raw);
+            String itemType = stringProperty(parsed.raw, "codexItemType");
+            boolean summary = MessageParser.isCompactSummaryRaw(parsed.raw);
+            boolean snapshot = isAuthoritativeSnapshot(parsed.raw) && (nativeItemId != null || summary
+                    || "agentMessage".equals(itemType) || "agent_message".equals(itemType));
+            JsonElement content = getMessageContentElement(parsed.raw);
+            // Use the same text aliases as extractMessageContent, preserving annotations.
+            if ((nativeItemId != null || snapshot) && content != null && content.isJsonArray()) {
+                for (JsonElement block : content.getAsJsonArray()) {
+                    String type = block.isJsonObject() ? stringProperty(block.getAsJsonObject(), "type") : null;
+                    if ("output_text".equals(type) || "input_text".equals(type)) {
+                        block.getAsJsonObject().addProperty("type", "text");
+                    }
                 }
-                currentAssistantMessage = existingNativeMessage;
-                assistantContent.setLength(0);
-                assistantContent.append(existingNativeMessage.content != null
-                        ? existingNativeMessage.content : "");
-            } else if (currentAssistantMessage != null
+            }
+            if (content != null && content.isJsonPrimitive() && content.getAsJsonPrimitive().isString()) {
+                // A cumulative string has no tool boundaries. Only append its unseen suffix.
+                if (isStreaming && !snapshot && nativeItemId == null && currentAssistantMessage != null
+                        && !assistantContent.isEmpty() && parsed.content.startsWith(assistantContent.toString())) {
+                    if (parsed.content.length() > assistantContent.length()) {
+                        applyTextDeltaToRaw(parsed.content.substring(assistantContent.length()));
+                    }
+                } else {
+                    assistantMessageObject(parsed.raw).add("content", CodexMessageConverter.convertToClaudeContentBlocks(content));
+                }
+            }
+
+            NativeItem item = nativeItemMessages.get(nativeItemId);
+            // A compaction summary owns a separate row even when its first block is plain text.
+            if (item == null && snapshot && !summary
+                    && currentAssistantMessage != null && nativeItemId(currentAssistantMessage.raw) == null) {
+                int prefixSize = matchingDraftPrefix(currentAssistantMessage.raw, parsed.raw);
+                if (prefixSize >= 0) {
+                    // An anonymous snapshot can only own the current draft, never a shared map entry.
+                    item = nativeItemId == null ? new NativeItem(currentAssistantMessage, prefixSize)
+                            : rememberNativeItem(nativeItemId, currentAssistantMessage, prefixSize);
+                }
+            }
+            if (item != null) {
+                Message target = item.message();
+                target.raw = snapshot ? replaceNativeSnapshot(item, parsed.raw)
+                        : messageMerger.mergeAssistantMessage(target.raw, parsed.raw);
+                target.content = item.prefixSize() == 0 ? parsed.content : extractMessageContent(target.raw);
+                // A late compaction completion must leave a newer reply's accumulator active.
+                if (!summary || currentAssistantMessage == null || currentAssistantMessage == target) {
+                    currentAssistantMessage = target;
+                    assistantContent.setLength(0);
+                    assistantContent.append(target.content);
+                }
+            } else if (!snapshot && currentAssistantMessage != null
                     && (nativeItemId == null || nativeItemId(currentAssistantMessage.raw) == null)) {
-                // A legacy delta placeholder has no native id. Adopt it when
-                // the first authoritative item snapshot arrives so the UI
-                // does not grow a second assistant bubble.
                 com.google.gson.JsonObject mergedRaw = messageMerger.mergeAssistantMessage(currentAssistantMessage.raw, parsed.raw);
-                currentAssistantMessage.content = parsed.content;
                 currentAssistantMessage.raw = mergedRaw;
                 if (nativeItemId != null) {
-                    rememberNativeItem(nativeItemId, currentAssistantMessage);
+                    rememberNativeItem(nativeItemId, currentAssistantMessage, 0);
                 }
-                assistantContent.setLength(0);
-                assistantContent.append(parsed.content != null ? parsed.content : "");
+                // Rebuild cumulative streaming prose from all merged text blocks so neither
+                // tool-only snapshots nor post-tool single-segment snapshots (including ones
+                // carrying an unstreamed tail) wipe earlier segments from assistantContent.
+                if (isStreaming && nativeItemId == null) {
+                    String mergedText = extractConcatenatedTextBlocks(mergedRaw);
+                    if (!mergedText.isEmpty() || assistantContent.length() == 0) {
+                        currentAssistantMessage.content = mergedText;
+                        assistantContent.setLength(0);
+                        assistantContent.append(mergedText);
+                    }
+                } else {
+                    currentAssistantMessage.content = parsed.content;
+                    assistantContent.setLength(0);
+                    assistantContent.append(parsed.content != null ? parsed.content : "");
+                }
             } else {
+                // The first update creates a row directly, bypassing the merger's scope handling.
+                parsed.raw.remove("partial");
                 state.addMessage(parsed);
                 if (nativeItemId != null) {
-                    rememberNativeItem(nativeItemId, parsed);
+                    rememberNativeItem(nativeItemId, parsed, 0);
                 }
                 currentAssistantMessage = parsed;
                 assistantContent.setLength(0);
                 assistantContent.append(parsed.content != null ? parsed.content : "");
             }
+            applyPendingUsage();
             callbackHandler.notifyMessageUpdate(state.getMessages());
 
             LOG.debug("Codex assistant message synchronized with raw JSON");
@@ -462,6 +515,14 @@ public class CodexMessageHandler implements MessageCallback {
             if (parsed == null) {
                 LOG.debug("Codex user message filtered out");
                 return;
+            }
+
+            if (MessageParser.isCompactSummaryRaw(msgJson)) {
+                TokenUsageUtils.clearContextUsageFromSessionMessages(state.getMessagesReference());
+                if ("gemini".equals(state.getProvider()) && currentTurnContextUsage != null
+                        && currentAssistantMessage != null) {
+                    currentAssistantMessage.raw.add("usage", currentTurnContextUsage.deepCopy());
+                }
             }
 
             if (!replaceOptimisticUserMessage(parsed) && !upsertNativeMessage(parsed)) {
@@ -493,7 +554,7 @@ public class CodexMessageHandler implements MessageCallback {
                 existing.raw = nativeMessage.raw;
                 String nativeItemId = nativeItemId(nativeMessage.raw);
                 if (nativeItemId != null) {
-                    rememberNativeItem(nativeItemId, existing);
+                    rememberNativeItem(nativeItemId, existing, 0);
                 }
                 return true;
             }
@@ -539,27 +600,81 @@ public class CodexMessageHandler implements MessageCallback {
         if (nativeItemId == null) {
             return false;
         }
-        Message existing = nativeItemMessages.get(nativeItemId);
-        if (existing == null) {
-            rememberNativeItem(nativeItemId, nativeMessage);
+        NativeItem item = nativeItemMessages.get(nativeItemId);
+        if (item == null) {
+            rememberNativeItem(nativeItemId, nativeMessage, 0);
             return false;
         }
+        Message existing = item.message();
         existing.content = nativeMessage.content;
         existing.raw = isAuthoritativeSnapshot(nativeMessage.raw)
                 ? nativeMessage.raw : messageMerger.mergeAssistantMessage(existing.raw, nativeMessage.raw);
         return true;
     }
 
-    private void rememberNativeItem(String nativeItemId, Message message) {
-        nativeItemMessages.put(nativeItemId, message);
-        if (nativeItemMessages.size() <= 2048) {
-            return;
+    private static int matchingDraftPrefix(JsonObject draft, JsonObject snapshot) {
+        if (MessageParser.isCompactSummaryRaw(draft)) {
+            return -1;
         }
-        Iterator<String> iterator = nativeItemMessages.keySet().iterator();
-        if (iterator.hasNext()) {
+        if (draft == null) {
+            return 0;
+        }
+        for (String field : Set.of("codexThreadId", "codexTurnId")) {
+            String id = stringProperty(draft, field);
+            String incomingId = stringProperty(snapshot, field);
+            if (id != null && incomingId != null && !id.equals(incomingId)) {
+                return -1;
+            }
+        }
+        JsonArray previous = MessageStructure.findContentArray(draft);
+        JsonArray incoming = MessageStructure.findContentArray(snapshot);
+        if (previous == null || previous.isEmpty()) {
+            return 0;
+        }
+        // A completed anonymous answer can be replayed, but a different item starts its own row.
+        if (isFinalNativeItem(draft)) {
+            if (!isFinalNativeItem(snapshot) || snapshot.has("codexItemId") || incoming == null || incoming.isEmpty()) {
+                return -1;
+            }
+            int prefix = previous.size() - incoming.size();
+            return prefix >= 0 && previous.asList().subList(prefix, previous.size()).equals(incoming.asList()) ? prefix : -1;
+        }
+        JsonElement tail = previous.get(previous.size() - 1);
+        if (!tail.isJsonObject() || incoming == null || incoming.isEmpty() || !incoming.get(0).isJsonObject()) {
+            return -1;
+        }
+        JsonElement type = tail.getAsJsonObject().get("type");
+        if (type == null || !type.isJsonPrimitive() || !Set.of("text", "thinking").contains(type.getAsString())) {
+            return -1;
+        }
+        return type.equals(incoming.get(0).getAsJsonObject().get("type")) ? previous.size() - 1 : -1;
+    }
+
+    private static JsonObject replaceNativeSnapshot(NativeItem item, JsonObject snapshot) {
+        JsonObject previous = item.message().raw;
+        JsonArray incoming = MessageStructure.findContentArray(snapshot);
+        if (item.prefixSize() > 0 && incoming != null) {
+            JsonArray blocks = MessageStructure.findContentArray(previous);
+            incoming.asList().addAll(0, blocks.asList().subList(0, item.prefixSize()));
+        }
+        // token_count and result are turn events, independent of item snapshots.
+        for (String field : Set.of("usage", "turnUsage", "turnCostUsd")) {
+            if (previous != null && previous.has(field) && !snapshot.has(field)) {
+                snapshot.add(field, previous.get(field).deepCopy());
+            }
+        }
+        return snapshot;
+    }
+
+    private NativeItem rememberNativeItem(String nativeItemId, Message message, int prefixSize) {
+        NativeItem item = new NativeItem(message, prefixSize);
+        nativeItemMessages.put(nativeItemId, item);
+        if (nativeItemMessages.size() > 2048) {
+            Iterator<String> iterator = nativeItemMessages.keySet().iterator();
             iterator.next();
             iterator.remove();
         }
+        return item;
     }
 
     private String nativeItemId(JsonObject raw) {
@@ -579,10 +694,13 @@ public class CodexMessageHandler implements MessageCallback {
                 ? raw.get("codexThreadId") + ":" + raw.get("codexTurnId") + ":" + value : value;
     }
 
-    private boolean isAuthoritativeSnapshot(JsonObject raw) {
-        return raw != null && ((raw.has("codexAuthoritative")
-                && raw.get("codexAuthoritative").getAsBoolean())
-                || (raw.has("codexSnapshot") && raw.get("codexSnapshot").getAsBoolean()));
+    private static boolean isFinalNativeItem(JsonObject raw) {
+        return raw != null && raw.get("codexAuthoritative") instanceof JsonPrimitive flag && flag.getAsBoolean();
+    }
+
+    private static boolean isAuthoritativeSnapshot(JsonObject raw) {
+        return isFinalNativeItem(raw)
+                || (raw != null && raw.get("codexSnapshot") instanceof JsonPrimitive flag && flag.getAsBoolean());
     }
 
     /**
@@ -667,18 +785,18 @@ public class CodexMessageHandler implements MessageCallback {
     /**
      * Handle a per-step usage marker ([USAGE] → onMessage("usage", json)).
      *
-     * <p>OpenCode and OMP emit one marker per model step. The latest step is the current
+     * <p>Gemini, OpenCode, and OMP emit one marker per model step. The latest step is the current
      * context snapshot ({@code message.usage}, read by the context ring); the steps
      * of a turn are summed into {@code turnUsage} for the message footer.</p>
      *
-     * <p><b>Provider gate:</b> only the gemini bridge's marker is consumed.
-     * dsh/omp/pi also emit [USAGE] through the shared marker protocol, but
-     * their payload shapes and per-call emission semantics are unvetted and
-     * their markers are dropped.
+     * <p>Gemini marks delayed earlier steps with {@code contextSnapshot: false};
+     * those markers affect only the turn total, keeping the newer context snapshot.</p>
+     *
+     * <p>Only providers with a verified per-model-step usage contract are accepted.
      *
      * <p>The gemini payload is the canonical claude-shape usage (input_tokens /
      * output_tokens / cache_creation_input_tokens / cache_read_input_tokens,
-     * plus an additive thinking_tokens) and is stored VERBATIM: the provider's
+     * plus an additive thinking_tokens). Its counters are stored as reported: the provider's
      * input figure is reported cache-exclusive, so the codex buildTurnUsage
      * normalization (input includes cache → subtract cacheRead) must NOT be
      * applied here. thinking_tokens passes through for the per-turn display
@@ -693,7 +811,7 @@ public class CodexMessageHandler implements MessageCallback {
         if (jsonContent == null || jsonContent.isEmpty()) {
             return;
         }
-        String provider = state.getProvider();
+        String provider = this.state.getProvider();
         if (provider == null || !STEP_USAGE_PROVIDERS.contains(provider)) {
             LOG.debug("Usage marker dropped (provider '" + provider
                     + "' is not vetted for [USAGE]): " + jsonContent);
@@ -711,12 +829,30 @@ public class CodexMessageHandler implements MessageCallback {
             // THIS turn's message instead of letting the marker fall onto the
             // previous turn's bubble (or vanish on the first turn). A fallback
             // content_delta later in the same turn then fills this message.
-            ensureCurrentAssistantMessageExists();
-            Message target = currentAssistantMessage;
-            assistantMessageObject(target.raw).add("usage", usage.deepCopy());
-            stampStepIntoTurnUsage(target, usage);
-            notifyContextUsageFromStep(usage);
-            callbackHandler.notifyMessageUpdate(state.getMessages());
+            this.ensureCurrentAssistantMessageExists();
+            Message target = this.currentAssistantMessage;
+            // A delayed earlier step contributes to the turn total without
+            // replacing the newer context snapshot already shown to the user.
+            // The flag is transport-only, so strip it before storing the usage.
+            JsonElement snapshotFlag = "gemini".equals(provider) ? usage.remove("contextSnapshot") : null;
+            boolean contextSnapshot = !(snapshotFlag != null && snapshotFlag.isJsonPrimitive()
+                    && snapshotFlag.getAsJsonPrimitive().isBoolean() && !snapshotFlag.getAsBoolean());
+            if ("gemini".equals(provider) && TokenUsageUtils.extractContextTokens(usage, provider) <= 0) {
+                contextSnapshot = false;
+            }
+            if (contextSnapshot) {
+                // An authoritative Gemini step supersedes any earlier ACP context snapshot.
+                if ("gemini".equals(provider)) {
+                    currentTurnContextUsage = usage.deepCopy();
+                    target.raw.remove("usage");
+                }
+                assistantMessageObject(target.raw).add("usage", usage.deepCopy());
+            }
+            this.stampStepIntoTurnUsage(target, usage);
+            if (contextSnapshot) {
+                this.notifyContextUsageFromStep(usage);
+            }
+            this.callbackHandler.notifyMessageUpdate(this.state.getMessages());
         } catch (Exception e) {
             LOG.debug("Usage marker parse skipped: " + e.getMessage());
         }
@@ -740,6 +876,57 @@ public class CodexMessageHandler implements MessageCallback {
         } else {
             target.raw.remove("turnCostUsd");
         }
+    }
+
+    private void handleGeminiContextUsage(String content) {
+        try {
+            JsonObject context = JsonParser.parseString(content).getAsJsonObject();
+            JsonElement usedValue = context.get("used");
+            JsonElement sizeValue = context.get("size");
+            if (usedValue == null || !usedValue.isJsonPrimitive() || !usedValue.getAsJsonPrimitive().isNumber()
+                    || sizeValue == null || !sizeValue.isJsonPrimitive() || !sizeValue.getAsJsonPrimitive().isNumber()) {
+                return;
+            }
+            int used = usedValue.getAsBigDecimal().intValueExact();
+            int size = sizeValue.getAsBigDecimal().intValueExact();
+            if (used > 0 && size > 0) {
+                // Replays and the final coalesced update read root usage. Do not put ACP
+                // occupancy in message.usage, which the UI can sum as billable steps.
+                ensureCurrentAssistantMessageExists();
+                JsonObject snapshot = new JsonObject();
+                snapshot.addProperty("input_tokens", used);
+                snapshot.addProperty("model_context_window", size);
+                currentTurnContextUsage = snapshot;
+                currentAssistantMessage.raw.add("usage", snapshot.deepCopy());
+                callbackHandler.notifyMessageUpdate(state.getMessages());
+                callbackHandler.notifyUsageUpdate(used, size);
+            }
+        } catch (RuntimeException e) {
+            LOG.debug("Gemini ACP context usage could not be parsed", e);
+        }
+    }
+
+    private String extractConcatenatedTextBlocks(JsonObject raw) {
+        if (raw == null) {
+            return "";
+        }
+        JsonElement contentEl = getMessageContentElement(raw);
+        if (contentEl == null || !contentEl.isJsonArray()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (JsonElement el : contentEl.getAsJsonArray()) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject block = el.getAsJsonObject();
+            if (block.has("type") && !block.get("type").isJsonNull()
+                    && "text".equals(block.get("type").getAsString())
+                    && block.has("text") && !block.get("text").isJsonNull()) {
+                sb.append(block.get("text").getAsString());
+            }
+        }
+        return sb.toString();
     }
 
     private void notifyContextUsageFromStep(com.google.gson.JsonObject stepUsage) {
@@ -840,6 +1027,17 @@ public class CodexMessageHandler implements MessageCallback {
         }
     }
 
+    private void applyPendingUsage() {
+        if (!awaitingFirstAssistant) {
+            return;
+        }
+        awaitingFirstAssistant = false;
+        if (currentTurnContextUsage != null || pendingTurnUsage != null) {
+            attachUsageToLastAssistant(currentTurnContextUsage, pendingTurnUsage);
+            pendingTurnUsage = null;
+        }
+    }
+
     /**
      * Attach usage data to the last assistant message's raw field.
      * The top-level usage field feeds the context-usage status bar; the optional
@@ -851,6 +1049,13 @@ public class CodexMessageHandler implements MessageCallback {
      * @since 1.0.0
      */
     private boolean attachUsageToLastAssistant(com.google.gson.JsonObject usage, com.google.gson.JsonObject turnUsage) {
+        // token_count and result can both precede the first item. Never update the previous turn.
+        if (awaitingFirstAssistant) {
+            if (turnUsage != null) {
+                pendingTurnUsage = turnUsage;
+            }
+            return false;
+        }
         java.util.List<Message> messages = state.getMessagesReference();
         for (int i = messages.size() - 1; i >= 0; i--) {
             Message msg = messages.get(i);
@@ -1190,14 +1395,10 @@ public class CodexMessageHandler implements MessageCallback {
             return;
         }
 
+        ensureAssistantForDelta("text");
         assistantContent.append(content);
-
-        if (currentAssistantMessage == null) {
-            currentAssistantMessage = new Message(Message.Type.ASSISTANT, assistantContent.toString());
-            state.addMessage(currentAssistantMessage);
-        } else {
-            currentAssistantMessage.content = assistantContent.toString();
-        }
+        currentAssistantMessage.content = assistantContent.toString();
+        applyTextDeltaToRaw(content);
 
         callbackHandler.notifyContentDelta(content);
         callbackHandler.notifyMessageUpdate(state.getMessages());
@@ -1214,9 +1415,24 @@ public class CodexMessageHandler implements MessageCallback {
             return;
         }
 
-        ensureCurrentAssistantMessageExists();
+        ensureAssistantForDelta("thinking");
         applyThinkingDeltaToRaw(content);
         callbackHandler.notifyThinkingDelta(content);
+    }
+
+    private void ensureAssistantForDelta(String type) {
+        // An ID-less delta can continue an open native item, but must not edit a preceding tool.
+        JsonObject raw = currentAssistantMessage == null ? null : currentAssistantMessage.raw;
+        if (nativeItemId(raw) != null || isAuthoritativeSnapshot(raw)) {
+            JsonArray blocks = MessageStructure.findContentArray(raw);
+            JsonElement tail = blocks == null || blocks.isEmpty() ? null : blocks.get(blocks.size() - 1);
+            if (MessageParser.isCompactSummaryRaw(raw)
+                    || (tail != null && tail.isJsonObject() && !type.equals(stringProperty(tail.getAsJsonObject(), "type")))
+                    || isFinalNativeItem(raw)) {
+                resetStreamingAccumulator();
+            }
+        }
+        ensureCurrentAssistantMessageExists();
     }
 
     /**
@@ -1226,22 +1442,76 @@ public class CodexMessageHandler implements MessageCallback {
      */
     private void ensureCurrentAssistantMessageExists() {
         if (currentAssistantMessage == null) {
-            com.google.gson.JsonObject raw = new com.google.gson.JsonObject();
-            raw.addProperty("type", "assistant");
-            com.google.gson.JsonObject messageObj = new com.google.gson.JsonObject();
-            messageObj.add("content", new com.google.gson.JsonArray());
-            raw.add("message", messageObj);
-            currentAssistantMessage = new Message(Message.Type.ASSISTANT, "", raw);
+            currentAssistantMessage = new Message(Message.Type.ASSISTANT, "", createAssistantRawShell());
             state.addMessage(currentAssistantMessage);
+            applyPendingUsage();
+        } else {
+            ensureAssistantRaw(currentAssistantMessage);
         }
-        if (currentAssistantMessage.raw == null) {
-            com.google.gson.JsonObject raw = new com.google.gson.JsonObject();
-            raw.addProperty("type", "assistant");
-            com.google.gson.JsonObject messageObj = new com.google.gson.JsonObject();
-            messageObj.add("content", new com.google.gson.JsonArray());
-            raw.add("message", messageObj);
-            currentAssistantMessage.raw = raw;
+    }
+
+    private static void ensureAssistantRaw(Message target) {
+        if (target.raw == null) {
+            target.raw = createAssistantRawShell();
         }
+    }
+
+    private static com.google.gson.JsonObject createAssistantRawShell() {
+        com.google.gson.JsonObject raw = new com.google.gson.JsonObject();
+        raw.addProperty("type", "assistant");
+        com.google.gson.JsonObject messageObj = new com.google.gson.JsonObject();
+        messageObj.add("content", new com.google.gson.JsonArray());
+        raw.add("message", messageObj);
+        return raw;
+    }
+
+    /**
+     * Find or append a trailing block of {@code blockType} ({@code "text"} or {@code "thinking"})
+     * in {@code currentAssistantMessage.raw}, starting a new block whenever a tool or opposite
+     * block precedes it.
+     */
+    private JsonObject findOrAppendTrailingRawBlock(String blockType) {
+        JsonObject message = assistantMessageObject(currentAssistantMessage.raw);
+        JsonArray content = message.has("content") && message.get("content").isJsonArray()
+                ? message.getAsJsonArray("content")
+                : new JsonArray();
+
+        JsonObject target = null;
+        if (content.size() > 0) {
+            JsonElement last = content.get(content.size() - 1);
+            if (last.isJsonObject()) {
+                JsonObject block = last.getAsJsonObject();
+                if (block.has("type") && !block.get("type").isJsonNull()
+                        && blockType.equals(block.get("type").getAsString())) {
+                    target = block;
+                }
+            }
+        }
+
+        if (target == null) {
+            target = new JsonObject();
+            target.addProperty("type", blockType);
+            if ("thinking".equals(blockType)) {
+                target.addProperty("thinking", "");
+            }
+            target.addProperty("text", "");
+            content.add(target);
+        }
+
+        message.add("content", content);
+        return target;
+    }
+
+    /**
+     * Append streamed text to the trailing {@code text} block of {@code currentAssistantMessage.raw},
+     * creating a new block whenever a tool call or thinking block precedes it.
+     */
+    private void applyTextDeltaToRaw(String delta) {
+        JsonObject target = findOrAppendTrailingRawBlock("text");
+        String existing = target.has("text") && !target.get("text").isJsonNull()
+                ? target.get("text").getAsString()
+                : "";
+        target.addProperty("text", existing + delta);
     }
 
     /**
@@ -1251,43 +1521,13 @@ public class CodexMessageHandler implements MessageCallback {
      * @since 1.0.0
      */
     private void applyThinkingDeltaToRaw(String delta) {
-        com.google.gson.JsonObject raw = currentAssistantMessage.raw;
-        com.google.gson.JsonObject message = raw.has("message") && raw.get("message").isJsonObject()
-                ? raw.getAsJsonObject("message")
-                : new com.google.gson.JsonObject();
-        com.google.gson.JsonArray content = message.has("content") && message.get("content").isJsonArray()
-                ? message.getAsJsonArray("content")
-                : new com.google.gson.JsonArray();
-
-        com.google.gson.JsonObject target = null;
-        if (content.size() > 0) {
-            com.google.gson.JsonElement last = content.get(content.size() - 1);
-            if (last.isJsonObject()) {
-                com.google.gson.JsonObject block = last.getAsJsonObject();
-                if (block.has("type") && "thinking".equals(block.get("type").getAsString())) {
-                    target = block;
-                }
-            }
-        }
-
-        if (target == null) {
-            target = new com.google.gson.JsonObject();
-            target.addProperty("type", "thinking");
-            target.addProperty("thinking", "");
-            target.addProperty("text", "");
-            content.add(target);
-        }
-
+        JsonObject target = findOrAppendTrailingRawBlock("thinking");
         String existing = target.has("thinking") && !target.get("thinking").isJsonNull()
                 ? target.get("thinking").getAsString()
                 : "";
         String next = existing + delta;
         target.addProperty("thinking", next);
         target.addProperty("text", next);
-
-        message.add("content", content);
-        raw.add("message", message);
-        currentAssistantMessage.raw = raw;
     }
 
     /**
@@ -1296,12 +1536,16 @@ public class CodexMessageHandler implements MessageCallback {
      * @since 1.0.0
      */
     private void handleStreamStart() {
+        // A newly bound Codex operation can report usage before turn/started.
+        if (!awaitingFirstAssistant || isStreaming || streamEndedThisTurn) {
+            currentTurnContextUsage = null;
+            resetStreamingAccumulator();
+        }
         isStreaming = true;
         streamEndedThisTurn = false;
-        currentTurnContextUsage = null;
+        awaitingFirstAssistant = true;
         stepTurnUsage.reset();
         stepTurnUsageTarget = null;
-        resetStreamingAccumulator();
         callbackHandler.notifyStreamStart();
         LOG.debug("Codex stream started");
     }
@@ -1323,6 +1567,7 @@ public class CodexMessageHandler implements MessageCallback {
         state.setBusy(false);
         state.setLoading(false);
         state.updateLastModifiedTime();
+        currentTurnContextUsage = null;
         resetStreamingAccumulator();
         callbackHandler.notifyStateChange(state.isBusy(), state.isLoading(), state.getError());
         LOG.debug("Codex stream ended");
@@ -1383,5 +1628,6 @@ public class CodexMessageHandler implements MessageCallback {
     private void resetStreamingAccumulator() {
         assistantContent.setLength(0);
         currentAssistantMessage = null;
+        pendingTurnUsage = null;
     }
 }

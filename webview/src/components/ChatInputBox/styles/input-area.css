@@ -122,10 +122,20 @@
   white-space: pre-wrap;
 }
 
+/* Chromium can represent a new paragraph as a break or as a nested block. */
+.input-editable,
+.input-editable :is(div, p) {
+  unicode-bidi: plaintext;
+}
+
 .input-editable:empty::before {
   content: attr(data-placeholder);
   color: var(--input-placeholder);
   pointer-events: none;
+}
+
+.chat-input-box[data-background-active] .input-editable:empty::before {
+  color: var(--text-secondary);
 }
 
 .input-editable:focus {

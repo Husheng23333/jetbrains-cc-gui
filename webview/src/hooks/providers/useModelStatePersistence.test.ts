@@ -161,6 +161,22 @@ describe('useModelStatePersistence — boot sync does not clobber the persisted 
     expect(bridgeEventsFor('set_codex_fast_mode')).toHaveLength(1);
   });
 
+  it('restores the Codex preset and sandbox together without overriding the Java session mode', () => {
+    localStorage.setItem('model-selection-state', JSON.stringify({
+      provider: 'codex', codexPermissionMode: 'plan', codexApprovalPreset: 'full-access',
+      codexSandboxSelection: 'read-only', codexSandboxSource: 'user',
+    }));
+    renderHook(() => useModelStatePersistence(makeOptions()));
+    vi.advanceTimersByTime(200);
+    const updates = bridgeEventsFor('codex_update_settings');
+    expect(updates).toHaveLength(1);
+    expect(JSON.parse(String(updates[0][1])).settings).toEqual({
+      collaborationMode: 'plan', approvalPreset: 'full-access', sandboxSelection: 'read-only', sandboxSource: 'user',
+    });
+    expect(bridgeEventsFor('set_codex_approval_preset')).toHaveLength(0);
+    expect(bridgeEventsFor('set_codex_sandbox_selection')).toHaveLength(0);
+  });
+
   it('restores a cc-switch route without assuming 1M before the picker has loaded', () => {
     localStorage.setItem('model-selection-state', JSON.stringify({
       provider: 'claude', claudeModel: 'ccs-claude-provider-b--glm-5.3[1M]', longContextEnabled: true,
@@ -302,14 +318,13 @@ describe('useModelStatePersistence — retired model migration', () => {
     renderHook(() => useModelStatePersistence(makeOptions({ setSelectedClaudeModel })));
     vi.advanceTimersByTime(200);
 
-    expect(setSelectedClaudeModel).toHaveBeenCalledWith('claude-sonnet-5');
+    expect(setSelectedClaudeModel).toHaveBeenCalledWith(DEFAULT_CLAUDE_MODEL_ID);
     expect(setSelectedClaudeModel).not.toHaveBeenCalledWith('claude-fable-5');
-    expect(bridgeEventsFor('set_model')).toEqual([['set_model', 'claude-sonnet-5']]);
+    expect(bridgeEventsFor('set_model')).toEqual([['set_model', DEFAULT_CLAUDE_MODEL_ID]]);
   });
 
   it('restores a saved custom model verbatim even when its id is in the retired table', () => {
-    // The user added claude-opus-4-8 as a custom model on purpose. Restoring it
-    // must not rewrite it to opus-5 the way a stale built-in id would be.
+    // 用户明确添加的自定义模型在恢复时保持原 ID，不迁移到内置替代模型。
     const setSelectedClaudeModel = vi.fn();
     localStorage.setItem('claude-custom-models', JSON.stringify([
       { id: 'claude-opus-4-8', label: 'My Opus 4.8' },
@@ -324,8 +339,34 @@ describe('useModelStatePersistence — retired model migration', () => {
     vi.advanceTimersByTime(200);
 
     expect(setSelectedClaudeModel).toHaveBeenCalledWith('claude-opus-4-8');
-    expect(setSelectedClaudeModel).not.toHaveBeenCalledWith('claude-opus-5');
+    expect(setSelectedClaudeModel).not.toHaveBeenCalledWith('claude-opus-5-6');
     expect(bridgeEventsFor('set_model')).toEqual([['set_model', 'claude-opus-4-8[1m]']]);
+  });
+
+  it('preserves a tab-provided 1M picker id before the supplier replies', () => {
+    window.__INITIAL_TAB_PROVIDER__ = 'claude';
+    window.__INITIAL_TAB_MODEL__ = 'claude-opus-5[1m]';
+    localStorage.setItem('model-selection-state', JSON.stringify({
+      claudeModel: DEFAULT_CLAUDE_MODEL_ID, longContextEnabled: false,
+    }));
+    const options = makeOptions();
+    renderHook(() => useModelStatePersistence(options));
+    vi.advanceTimersByTime(200);
+    expect(options.setSelectedClaudeModel).toHaveBeenLastCalledWith('claude-opus-5');
+    expect(options.setLongContextEnabled).toHaveBeenLastCalledWith(true);
+    expect(bridgeEventsFor('set_model')).toEqual([['set_model', 'claude-opus-5[1m]']]);
+  });
+
+  it('does not overwrite a supplier choice made before the deferred boot sync', () => {
+    localStorage.setItem('model-selection-state', JSON.stringify({
+      provider: 'claude', claudeModel: DEFAULT_CLAUDE_MODEL_ID, longContextEnabled: false,
+    }));
+    const { rerender } = renderHook((options) => useModelStatePersistence(options), {
+      initialProps: makeOptions({ selectedClaudeModel: DEFAULT_CLAUDE_MODEL_ID }),
+    });
+    rerender(makeOptions({ selectedClaudeModel: 'claude-opus-5', longContextEnabled: true }));
+    vi.advanceTimersByTime(200);
+    expect(bridgeEventsFor('set_model')).toEqual([['set_model', 'claude-opus-5[1m]']]);
   });
 
   it('migrates a backend-supplied retired model via __INITIAL_TAB_MODEL__', () => {
@@ -341,8 +382,8 @@ describe('useModelStatePersistence — retired model migration', () => {
     renderHook(() => useModelStatePersistence(makeOptions({ setSelectedClaudeModel })));
     vi.advanceTimersByTime(200);
 
-    expect(setSelectedClaudeModel).toHaveBeenCalledWith('claude-sonnet-5');
-    expect(bridgeEventsFor('set_model')).toEqual([['set_model', 'claude-sonnet-5']]);
+    expect(setSelectedClaudeModel).toHaveBeenCalledWith(DEFAULT_CLAUDE_MODEL_ID);
+    expect(bridgeEventsFor('set_model')).toEqual([['set_model', DEFAULT_CLAUDE_MODEL_ID]]);
   });
 
   it('falls back to the default model (not the list head) for unrecognized saved models', () => {
@@ -680,6 +721,7 @@ describe('useModelStatePersistence — gemini permission mode slot', () => {
   });
 
   afterEach(() => {
+    delete window.__INITIAL_TAB_GEMINI_SANDBOX__;
     vi.useRealTimers();
     delete (window as unknown as { sendToJava?: unknown }).sendToJava;
     delete window.__CCGUI_PAGE_CONTEXT_READY__;
@@ -705,19 +747,41 @@ describe('useModelStatePersistence — gemini permission mode slot', () => {
     expect(setPermissionMode).toHaveBeenCalledWith('plan');
   });
 
-  it('restores the sandbox mode — no restore path may coerce or drop it', () => {
+  it('migrates legacy gemini sandbox mode into the independent geminiSandbox toggle on restore', () => {
     const setGeminiPermissionMode = vi.fn();
     const setPermissionMode = vi.fn();
+    const setGeminiSandbox = vi.fn();
     localStorage.setItem('model-selection-state', JSON.stringify({
       provider: 'gemini',
       geminiPermissionMode: 'sandbox',
     }));
 
-    renderHook(() => useModelStatePersistence(makeOptions({ setGeminiPermissionMode, setPermissionMode })));
+    renderHook(() => useModelStatePersistence(makeOptions({
+      setGeminiPermissionMode,
+      setPermissionMode,
+      setGeminiSandbox,
+    })));
     vi.advanceTimersByTime(200);
 
-    expect(setGeminiPermissionMode).toHaveBeenCalledWith('sandbox');
-    expect(setPermissionMode).toHaveBeenCalledWith('sandbox');
+    expect(setGeminiPermissionMode).toHaveBeenCalledWith('default');
+    expect(setPermissionMode).toHaveBeenCalledWith('default');
+    expect(setGeminiSandbox).toHaveBeenCalledWith(true);
+    expect(bridgeEventsFor('set_gemini_sandbox')).toEqual([['set_gemini_sandbox', 'true']]);
+  });
+
+  it('keeps an explicitly disabled tab sandbox when shared storage uses the legacy mode', () => {
+    const setGeminiSandbox = vi.fn();
+    window.__INITIAL_TAB_GEMINI_SANDBOX__ = false;
+    localStorage.setItem('model-selection-state', JSON.stringify({
+      provider: 'gemini',
+      geminiPermissionMode: 'sandbox',
+    }));
+
+    renderHook(() => useModelStatePersistence(makeOptions({ setGeminiSandbox })));
+    vi.advanceTimersByTime(200);
+
+    expect(setGeminiSandbox).toHaveBeenLastCalledWith(false);
+    expect(bridgeEventsFor('set_gemini_sandbox')).toEqual([]);
   });
 
   it('sanitizes a corrupted claude snapshot carrying a provider-specific mode id', () => {
@@ -729,6 +793,7 @@ describe('useModelStatePersistence — gemini permission mode slot', () => {
     localStorage.setItem('model-selection-state', JSON.stringify({
       provider: 'claude',
       claudePermissionMode: 'sandbox',
+      geminiPermissionMode: 'sandbox',
     }));
 
     renderHook(() => useModelStatePersistence(makeOptions({ setClaudePermissionMode, setPermissionMode })));
@@ -736,6 +801,7 @@ describe('useModelStatePersistence — gemini permission mode slot', () => {
 
     expect(setClaudePermissionMode).toHaveBeenCalledWith('default');
     expect(setPermissionMode).toHaveBeenCalledWith('default');
+    expect(bridgeEventsFor('set_gemini_sandbox')).toEqual([]);
   });
 
   it('coerces an omp role id found in the gemini slot back to default on restore', () => {

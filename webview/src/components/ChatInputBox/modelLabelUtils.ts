@@ -1,4 +1,4 @@
-import { AVAILABLE_MODELS, modelSupports1MContext } from './types';
+import { AVAILABLE_MODELS, CODEX_MODELS, GROK_MODELS, modelSupports1MContext } from './types';
 import type { ModelInfo } from './types';
 import { resolveClaudeModelMappingLabel } from '../../utils/claudeModelMapping';
 
@@ -13,10 +13,10 @@ const DEFAULT_MODEL_MAP: Record<string, ModelInfo> = AVAILABLE_MODELS.reduce(
 );
 
 export const MODEL_LABEL_KEYS: Record<string, string> = {
+  'claude-opus-5-6': 'models.claude.opus56.label',
   'claude-opus-5-5': 'models.claude.opus55.label',
-  'claude-opus-5': 'models.claude.opus5.label',
+  'claude-sonnet-5-6': 'models.claude.sonnet56.label',
   'claude-sonnet-5-5': 'models.claude.sonnet55.label',
-  'claude-sonnet-5': 'models.claude.sonnet5.label',
   'claude-sonnet-4-6': 'models.claude.sonnet46.label',
   'claude-fable-5-2': 'models.claude.fable52.label',
   'claude-fable-5-1': 'models.claude.fable51.label',
@@ -38,10 +38,10 @@ export const MODEL_LABEL_KEYS: Record<string, string> = {
 };
 
 export const MODEL_DESCRIPTION_KEYS: Record<string, string> = {
+  'claude-opus-5-6': 'models.claude.opus56.description',
   'claude-opus-5-5': 'models.claude.opus55.description',
-  'claude-opus-5': 'models.claude.opus5.description',
+  'claude-sonnet-5-6': 'models.claude.sonnet56.description',
   'claude-sonnet-5-5': 'models.claude.sonnet55.description',
-  'claude-sonnet-5': 'models.claude.sonnet5.description',
   'claude-sonnet-4-6': 'models.claude.sonnet46.description',
   'claude-fable-5-2': 'models.claude.fable52.description',
   'claude-fable-5-1': 'models.claude.fable51.description',
@@ -71,8 +71,10 @@ export const MODEL_ID_TO_MAPPING_KEY: Record<string, string> = {
   'claude-fable-5-2': 'fable',
   'claude-fable-5-1': 'fable',
   'claude-fable-5': 'fable',
+  'claude-opus-5-6': 'opus',
   'claude-opus-5-5': 'opus',
   'claude-opus-5': 'opus',
+  'claude-sonnet-5-6': 'sonnet',
   'claude-sonnet-5-5': 'sonnet',
   'claude-sonnet-5': 'sonnet',
   'claude-sonnet-4-7': 'sonnet',
@@ -215,9 +217,15 @@ export function resolveModelDisplayLabel(
   );
 }
 
+const BUILT_IN_DESCRIPTIONS = new Map(
+  [...AVAILABLE_MODELS, ...CODEX_MODELS, ...GROK_MODELS].map((model) => [model.id, model.description]),
+);
+
 export function resolveModelDescription(model: ModelInfo, t: Translate): string | undefined {
   const descriptionKey = MODEL_DESCRIPTION_KEYS[model.id];
-  if (descriptionKey) {
+  // Only our own built-in copy is localized; text a CLI catalog sent (Codex model/list) stays current.
+  const fromCatalog = Boolean(model.description) && model.description !== BUILT_IN_DESCRIPTIONS.get(model.id);
+  if (descriptionKey && !fromCatalog) {
     return t(descriptionKey);
   }
   return model.description;

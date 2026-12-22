@@ -150,7 +150,7 @@ export function useSessionManagement({
   }, [addToast, t]);
 
   const beginSessionTransition = useCallback((nextSessionId: string | null, nextTitle: string | null,
-    applyTarget?: () => void, backendToken?: string, waitForDeletion = false) => {
+    target?: { apply?: () => void; preserveDraft?: boolean }, backendToken?: string, waitForDeletion = false) => {
     if (getSessionTransitionPending() && !backendToken && !isSessionTransitionRetryable()) {
       addToast(t('chat.sessionTransitionInProgress', {
         defaultValue: 'A session change is already in progress. Please wait a moment.',
@@ -209,8 +209,8 @@ export function useSessionManagement({
       setUsagePercentage(0);
       setUsageUsedTokens(undefined);
       setUsageMaxTokens(undefined);
-      applyTarget?.();
-    }, window.__sessionTransitionToken);
+      target?.apply?.();
+    }, window.__sessionTransitionToken, target?.preserveDraft);
 
     // A slow/missing reply is not evidence that Java abandoned this swap. Keep
     // the queue barrier, but let an explicit retry supersede this generation.
@@ -364,7 +364,9 @@ export function useSessionManagement({
     };
   }, [handleHistoryDeleteResult]);
 
-  // Create new session
+  // Sibling callbacks can share the same closure context. Only capture the
+  // confirmation decision so a long-lived command cannot retain old rows.
+  const hasMessages = messages.length > 0;
   const createNewSession = useCallback(() => {
     // [FIX] Prioritize loading check - if AI is responding, must interrupt first
     // This prevents creating new session without stopping the current conversation
@@ -375,7 +377,7 @@ export function useSessionManagement({
       // and must always require explicit confirmation.
       pendingActionRef.current = 'newSession';
       setShowInterruptConfirm(true);
-    } else if (messages.length > 0) {
+    } else if (hasMessages) {
       // If the user previously ticked "don't ask again", skip the dialog and
       // proceed directly. Preference is read fresh each call so the setting
       // page toggle takes effect immediately.
@@ -392,27 +394,26 @@ export function useSessionManagement({
       if (!beginSessionTransition(null, null)) return;
       dispatchTransition('create_new_session');
     }
-  }, [beginSessionTransition, messages.length, loading, dispatchTransition]);
+  }, [beginSessionTransition, hasMessages, loading, dispatchTransition]);
 
   // Force create new session (no confirmation, used by /clear /new /reset commands)
   const forceCreateNewSession = useCallback(() => {
     if (!beginSessionTransition(null, null)) return;
     dispatchTransition('create_new_session');
-  }, [beginSessionTransition, loading, dispatchTransition]);
+  }, [beginSessionTransition, dispatchTransition]);
 
   const forceCreateNewSessionWithProvider = useCallback((providerId: string, onAccepted?: () => void) => {
-    if (!beginSessionTransition(null, null, onAccepted)) return;
+    if (!beginSessionTransition(null, null, { apply: onAccepted, preserveDraft: true })) return;
     dispatchTransition('create_new_session', { provider: providerId });
-  }, [beginSessionTransition, loading, dispatchTransition]);
+  }, [beginSessionTransition, dispatchTransition]);
 
   // Confirm new session
   const handleConfirmNewSession = useCallback(() => {
     setShowNewSessionConfirm(false);
-    // [FIX] Safety check: if loading started while dialog was open, send interrupt first
     if (!beginSessionTransition(null, null)) return;
     dispatchTransition('create_new_session');
     pendingActionRef.current = null;
-  }, [beginSessionTransition, loading, dispatchTransition]);
+  }, [beginSessionTransition, dispatchTransition]);
 
   // Cancel new session
   const handleCancelNewSession = useCallback(() => {
@@ -479,14 +480,14 @@ export function useSessionManagement({
 
     // Switching to a different session: interrupt first
     // if the AI is mid-reply, then do a full session swap.
-    if (!beginSessionTransition(sessionId, session?.title ?? null, applyTargetModel)) return;
+    if (!beginSessionTransition(sessionId, session?.title ?? null, { apply: applyTargetModel })) return;
     dispatchTransition('load_session', {
       sessionId,
       provider: effectiveProvider,
       ...(bridgeModel ? { model: bridgeModel } : {}),
     });
     setCurrentView('chat');
-  }, [applyHistoryModel, beginSessionTransition, currentProvider, loading, setCurrentView, currentSessionId, dispatchTransition]);
+  }, [applyHistoryModel, beginSessionTransition, currentProvider, setCurrentView, currentSessionId, dispatchTransition]);
 
   // Delete history session
   const deleteHistorySession = useCallback((sessionId: string) => {
@@ -570,7 +571,7 @@ export function useSessionManagement({
     if (!awaitsDeletionResult) {
       showSessionDeletedToast(startedSessionTransition);
     }
-  }, [historyData, currentSessionId, loading, awaitsDeletionResult, requestHistoryDeletion, setHistoryData, beginSessionTransition, showSessionDeletedToast, dispatchTransition]);
+  }, [historyData, currentSessionId, awaitsDeletionResult, requestHistoryDeletion, setHistoryData, beginSessionTransition, showSessionDeletedToast, dispatchTransition]);
 
   // Export history session
   const exportHistorySession = useCallback((sessionId: string, title: string) => {

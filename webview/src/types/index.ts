@@ -57,7 +57,7 @@ export function isCompactSummaryMetadata(obj: unknown): obj is CompactSummaryMet
 export type ClaudeContentBlock =
   | { type: 'text'; text?: string }
   | { type: 'thinking'; thinking?: string; text?: string; native?: boolean; status?: string }
-  | { type: 'tool_use'; id?: string; name?: string; input?: ToolInput }
+  | { type: 'tool_use'; id?: string; name?: string; input?: ToolInput; timestamp?: string | number }
   | { type: 'image'; src?: string; mediaType?: string; alt?: string }
   | { type: 'attachment'; fileName?: string; mediaType?: string }
   | { type: 'task_notification'; icon: string; summary: string; status: string; detail?: string }
@@ -103,18 +103,37 @@ export interface ClaudeMessage {
    * be merged. Undefined for history messages loaded from JSONL files.
    */
   __turnId?: number;
+  /** Runtime-only: the last assistant row before a Claude compaction boundary. */
+  __compactClosed?: boolean;
   /**
    * Runtime-only: marks assistant fragments received via window.onInterTurnMessage
    * during a background follow-up turn so multi-step tool loops share one bubble
    * across text/tool_use transitions without merging into adjacent turns.
    */
   __interTurn?: boolean;
-  /** Runtime-only receipt for a terminal record folded into an existing follow-up row. */
-  __interTurnEndUuid?: string | null;
+  /** True on a user row the CLI persisted for a steer (`raw.steered` mirrors it). */
+  steered?: boolean;
+  /** Frontend steer attempt id; receipts are matched on this value. */
+  steerId?: string;
+  /** True while the CLI has not folded the steer into the running turn yet. */
+  steerPending?: boolean;
+  /**
+   * Settled by a backstop (TTL / turn end) rather than by a fold receipt, so
+   * delivery is still unconfirmed and the badge must stay neutral.
+   */
+  steerUnconfirmed?: boolean;
+  /** The CLI started a separate turn for this queued message. */
+  steerDeferred?: boolean;
+  /**
+   * Webview-only position inside the assistant row for this steer. Captured at
+   * dispatch and re-anchored to the fold receipt for a live tool-boundary fold.
+   */
+  steerBoundary?: { text: string; blockCount: number; afterClosed?: boolean };
   [key: string]: unknown;
 }
 
 export interface CodexHistoryPageInfo {
+  batchCount?: number;
   transitionToken?: string;
   pageId: string;
   sessionId: string;
@@ -186,6 +205,7 @@ export interface HistoryData {
   nativeRequestId?: string;
   cursor?: unknown;
   partial?: boolean;
+  pageStatus?: 'loading' | 'error';
 }
 
 // File changes types

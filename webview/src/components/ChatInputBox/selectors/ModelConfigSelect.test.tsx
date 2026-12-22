@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModelConfigSelect, SUBMENU_HOVER_DELAY_MS, SUBMENU_TRIGGER_DELAY_MS } from './ModelConfigSelect';
+import { ModelConfigTogglesContext } from '../../../contexts/ModelConfigTogglesContext';
 import { STORAGE_KEYS } from '../../../types/provider';
 
 vi.mock('antd/es/switch', () => ({
@@ -31,7 +32,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const claudeModels = [
-  { id: 'claude-sonnet-5', label: 'Sonnet 5', description: 'Default' },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', description: 'Default' },
   { id: 'claude-haiku-4-5', label: 'Haiku 4.5', description: 'Fast' },
 ];
 
@@ -69,7 +70,7 @@ describe('ModelConfigSelect', () => {
     expect(screen.queryByText('Ultra')).toBeNull();
   });
 
-  it.each(['claude-sonnet-5', 'custom-native-model'])('defers Ultracode availability to the CLI for %s without xhigh', modelId => {
+  it.each(['claude-sonnet-5-5', 'custom-native-model'])('defers Ultracode availability to the CLI for %s without xhigh', modelId => {
     const onClaudeUltracodeChange = vi.fn();
     const onReasoningChange = vi.fn();
     render(<ModelConfigSelect selectedModel={modelId} onModelSelect={vi.fn()}
@@ -134,7 +135,7 @@ describe('ModelConfigSelect', () => {
       expect(row.textContent).toContain(model.label);
       expect(row.textContent).toContain(model.description);
     }
-    expect(screen.queryByTestId('model-option-claude-sonnet-5')).toBeNull();
+    expect(screen.queryByTestId('model-option-claude-sonnet-5-5')).toBeNull();
     fireEvent.click(screen.getByTestId('model-option-ccs-claude-provider-a--grok-4.7'));
     expect(onModelSelect).toHaveBeenCalledWith('ccs-claude-provider-a--grok-4.7');
     unmount();
@@ -143,7 +144,7 @@ describe('ModelConfigSelect', () => {
   it('collapses model and effort into one summary trigger', () => {
     render(
       <ModelConfigSelect
-        selectedModel="claude-sonnet-5"
+        selectedModel="claude-sonnet-5-5"
         onModelSelect={vi.fn()}
         models={claudeModels}
         currentProvider="claude"
@@ -155,7 +156,7 @@ describe('ModelConfigSelect', () => {
     );
 
     const trigger = screen.getByTestId('model-config-trigger');
-    expect(trigger.textContent).toContain('models.claude.sonnet5.label');
+    expect(trigger.textContent).toContain('models.claude.sonnet55.label');
     expect(trigger.textContent).toContain('1M');
     expect(trigger.textContent).toContain('High');
     expect(screen.queryByTestId('model-config-dropdown')).toBeNull();
@@ -164,7 +165,7 @@ describe('ModelConfigSelect', () => {
   it('shows the model list flat with the function rows below it', () => {
     render(
       <ModelConfigSelect
-        selectedModel="claude-sonnet-5"
+        selectedModel="claude-sonnet-5-5"
         onModelSelect={vi.fn()}
         models={claudeModels}
         currentProvider="claude"
@@ -179,7 +180,7 @@ describe('ModelConfigSelect', () => {
 
     // Model list is inline, not behind a fly-out row.
     expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy();
-    expect(screen.getByTestId('model-option-claude-sonnet-5')).toBeTruthy();
+    expect(screen.getByTestId('model-option-claude-sonnet-5-5')).toBeTruthy();
     // All function rows sit below the model list, next to the trigger.
     const modelList = screen.getByTestId('model-selector-dropdown');
     for (const rowTestId of ['model-config-option-context', 'model-config-option-effort']) {
@@ -200,7 +201,7 @@ describe('ModelConfigSelect', () => {
     const onModelSelect = vi.fn();
     render(
       <ModelConfigSelect
-        selectedModel="claude-sonnet-5"
+        selectedModel="claude-sonnet-5-5"
         onModelSelect={onModelSelect}
         models={claudeModels}
         currentProvider="claude"
@@ -220,7 +221,7 @@ describe('ModelConfigSelect', () => {
     const onModelSelect = vi.fn();
     render(
       <ModelConfigSelect
-        selectedModel="claude-sonnet-5"
+        selectedModel="claude-sonnet-5-5"
         onModelSelect={onModelSelect}
         models={claudeModels}
         currentProvider="claude"
@@ -230,7 +231,7 @@ describe('ModelConfigSelect', () => {
     );
 
     fireEvent.click(screen.getByTestId('model-config-trigger'));
-    fireEvent.click(screen.getByTestId('model-option-claude-sonnet-5'));
+    fireEvent.click(screen.getByTestId('model-option-claude-sonnet-5-5'));
 
     expect(screen.getByTestId('model-config-dropdown')).toBeTruthy();
   });
@@ -239,7 +240,7 @@ describe('ModelConfigSelect', () => {
     const onReasoningChange = vi.fn();
     render(
       <ModelConfigSelect
-        selectedModel="claude-sonnet-5"
+        selectedModel="claude-sonnet-5-5"
         onModelSelect={vi.fn()}
         models={claudeModels}
         currentProvider="claude"
@@ -317,7 +318,7 @@ describe('ModelConfigSelect', () => {
     const onLongContextChange = vi.fn();
     render(
       <ModelConfigSelect
-        selectedModel="claude-sonnet-5"
+        selectedModel="claude-sonnet-5-5"
         onModelSelect={vi.fn()}
         models={claudeModels}
         currentProvider="claude"
@@ -548,5 +549,78 @@ describe('ModelConfigSelect — OMP approvals and effort', () => {
     const dropdown = screen.getByTestId('reasoning-selector-dropdown');
     expect(dropdown.querySelectorAll('.selector-option')).toHaveLength(4);
     expect(dropdown.textContent).not.toContain('Max');
+  });
+});
+
+describe('ModelConfigSelect Gemini sandbox toggle', () => {
+  const geminiModels = [{ id: 'auto', label: 'Default (CLI)' }];
+
+  it('renders and toggles Gemini sandbox via click and keyboard, and updates trigger summary', () => {
+    const onGeminiSandboxChange = vi.fn();
+    const { rerender } = render(
+      <ModelConfigSelect
+        selectedModel="auto"
+        onModelSelect={vi.fn()}
+        models={geminiModels}
+        currentProvider="gemini"
+        geminiSandbox={false}
+        onGeminiSandboxChange={onGeminiSandboxChange}
+      />
+    );
+    expect(screen.getByTestId('model-config-trigger').textContent).not.toContain('Sandbox');
+
+    fireEvent.click(screen.getByTestId('model-config-trigger'));
+    const row = screen.getByTestId('model-config-option-gemini-sandbox');
+    expect(row.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(row);
+    expect(onGeminiSandboxChange).toHaveBeenCalledWith(true);
+
+    rerender(
+      <ModelConfigSelect
+        selectedModel="auto"
+        onModelSelect={vi.fn()}
+        models={geminiModels}
+        currentProvider="gemini"
+        geminiSandbox={true}
+        onGeminiSandboxChange={onGeminiSandboxChange}
+      />
+    );
+    expect(screen.getByTestId('model-config-trigger').textContent).toContain('Sandbox');
+    fireEvent.keyDown(screen.getByTestId('model-config-option-gemini-sandbox'), { key: ' ' });
+    expect(onGeminiSandboxChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('reads Gemini sandbox state and handler from ModelConfigTogglesContext when props are omitted', () => {
+    const onGeminiSandboxChange = vi.fn();
+    render(
+      <ModelConfigTogglesContext.Provider value={{ geminiSandbox: true, onGeminiSandboxChange }}>
+        <ModelConfigSelect
+          selectedModel="auto"
+          onModelSelect={vi.fn()}
+          models={geminiModels}
+          currentProvider="gemini"
+        />
+      </ModelConfigTogglesContext.Provider>
+    );
+    expect(screen.getByTestId('model-config-trigger').textContent).toContain('Sandbox');
+    fireEvent.click(screen.getByTestId('model-config-trigger'));
+    fireEvent.click(screen.getByTestId('model-config-option-gemini-sandbox'));
+    expect(onGeminiSandboxChange).toHaveBeenCalledWith(false);
+  });
+
+  it.each(['claude', 'codex', 'omp'])('hides the Gemini sandbox row for %s', (provider) => {
+    render(
+      <ModelConfigSelect
+        selectedModel="auto"
+        onModelSelect={vi.fn()}
+        models={geminiModels}
+        currentProvider={provider}
+        geminiSandbox={true}
+        onGeminiSandboxChange={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId('model-config-trigger').textContent).not.toContain('Sandbox');
+    fireEvent.click(screen.getByTestId('model-config-trigger'));
+    expect(screen.queryByTestId('model-config-option-gemini-sandbox')).toBeNull();
   });
 });

@@ -52,6 +52,17 @@ describe('cc-switch aggregation in the chat toolbar', () => {
     expect(onModelSelect).not.toHaveBeenCalled();
   });
 
+  it('migrates a delisted preference only after the supplier stops offering the exact id', () => {
+    const onModelSelect = vi.fn();
+    const id = 'claude-opus-5';
+    render(<ButtonArea currentProvider="claude" selectedModel={id} onModelSelect={onModelSelect} />);
+    expect(onModelSelect).not.toHaveBeenCalled();
+    emit({ success: true, provider: 'claude', models: [{ id, label: 'Pinned Opus' }] });
+    expect(onModelSelect).not.toHaveBeenCalled();
+    emit({ success: true, provider: 'claude', models: [] });
+    expect(onModelSelect).toHaveBeenCalledExactlyOnceWith('claude-opus-5-6');
+  });
+
   it('returns to the default Claude slot when cc-switch exits aggregation', () => {
     const onModelSelect = vi.fn();
     render(<ButtonArea currentProvider="claude" selectedModel={models[0].id} onModelSelect={onModelSelect} />);
@@ -89,5 +100,17 @@ describe('cc-switch aggregation in the chat toolbar', () => {
     emit({ success: true, provider: 'claude', models: [], modelMapping: { sonnet: 'direct-flash', opus: 'direct-pro', fable: 'direct-fable', haiku: 'direct-fast' } });
     expect(screen.getByTestId('models').textContent).toContain('direct-flash');
     expect(screen.getByTestId('models').textContent).not.toContain('GLM Flash');
+  });
+  it('drops the previous provider model when the chat moves to the built-in Claude list', () => {
+    const onModelSelect = vi.fn();
+    const deepseek = [{ id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' }];
+    const { rerender } = render(<ButtonArea currentProvider="claude" selectedModel="deepseek-v4-flash" onModelSelect={onModelSelect} />);
+    emit({ success: true, provider: 'claude', models: deepseek, defaultModel: 'deepseek-v4-flash', replaceBuiltInOptions: true });
+    expect(onModelSelect).not.toHaveBeenCalled();
+    emit({ success: true, provider: 'claude', models: [] });
+    expect(onModelSelect).toHaveBeenCalledExactlyOnceWith(DEFAULT_CLAUDE_MODEL_ID);
+    onModelSelect.mockClear();
+    rerender(<ButtonArea currentProvider="claude" selectedModel="claude-opus-5-6" onModelSelect={onModelSelect} />);
+    expect(onModelSelect).not.toHaveBeenCalled();
   });
 });

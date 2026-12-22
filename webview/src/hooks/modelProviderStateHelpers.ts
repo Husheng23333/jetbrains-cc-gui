@@ -2,12 +2,10 @@ import { sendBridgeEvent } from '../utils/bridge';
 import {
   apply1MContextSuffix,
   isValidPermissionMode,
-  normalizeClaudeModelId,
   strip1MContextSuffix,
 } from '../components/ChatInputBox/types';
 import type { ModelInfo, PermissionMode } from '../components/ChatInputBox/types';
 import type { ProviderConfig } from '../types/provider';
-import { readCustomClaudeModelIds } from '../utils/customClaudeModels';
 import { normalizeCliPermissionMode, ompModeForModelId } from './providers/cliProviders';
 
 /**
@@ -159,6 +157,60 @@ const SANDBOX_POLICY_MODES: Record<string, CodexSandboxSelection> = {
   dangerFullAccess: 'danger-full-access',
   'danger-full-access': 'danger-full-access',
 };
+
+const COMPACT_TO_WIRE_SANDBOX: Record<CodexSandboxSelection, 'readOnly' | 'workspaceWrite' | 'dangerFullAccess'> = {
+  'read-only': 'readOnly',
+  'workspace-write': 'workspaceWrite',
+  'danger-full-access': 'dangerFullAccess',
+};
+
+/**
+ * Whether the active Codex permission mode enforces read-only + manual file
+ * approval (Suggest Mode). Plan Mode keeps approval and sandbox independent.
+ */
+export function codexRequiresManualFileReview(permissionMode: unknown): boolean {
+  return permissionMode === 'default';
+}
+
+export interface ExpectedCodexRuntimeSettings {
+  collaborationMode: CodexCollaborationMode;
+  approvalPolicy: 'on-request' | 'never';
+  approvalsReviewer: 'user' | 'auto_review';
+  sandbox: CodexSandboxSelection;
+  sandboxPolicyType: 'readOnly' | 'workspaceWrite' | 'dangerFullAccess';
+}
+
+/**
+ * Effective settings the Codex app-server is expected to confirm for the
+ * active UI state. In Suggest Mode (`default`), the bridge enforces read-only
+ * + on-request + user regardless of the saved sandbox preference.
+ */
+export function expectedCodexRuntimeSettings(options: {
+  permissionMode: unknown;
+  collaborationMode: CodexCollaborationMode;
+  approvalPreset: CodexApprovalPreset;
+  sandboxSelection: CodexSandboxSelection;
+}): ExpectedCodexRuntimeSettings {
+  if (codexRequiresManualFileReview(options.permissionMode)) {
+    return {
+      collaborationMode: options.collaborationMode,
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+      sandboxPolicyType: 'readOnly',
+    };
+  }
+  const approvalPolicy = options.approvalPreset === 'sandboxed-auto' || options.approvalPreset === 'full-access'
+    ? 'never' : 'on-request';
+  const approvalsReviewer = options.approvalPreset === 'request' ? 'user' : 'auto_review';
+  return {
+    collaborationMode: options.collaborationMode,
+    approvalPolicy,
+    approvalsReviewer,
+    sandbox: options.sandboxSelection,
+    sandboxPolicyType: COMPACT_TO_WIRE_SANDBOX[options.sandboxSelection],
+  };
+}
 
 /**
  * Effective sandbox from a `thread/settings/updated` payload, or null when the
@@ -340,11 +392,10 @@ export function applyModelSelect(
   actions: ModelSelectActions,
 ): void {
   if (providerId === 'claude') {
-    const strippedModelId = strip1MContextSuffix(modelId);
-    // Explicit user pick: a custom model id is forwarded verbatim, never migrated.
-    const normalizedModelId = normalizeClaudeModelId(strippedModelId, readCustomClaudeModelIds());
-    actions.setSelectedClaudeModel(normalizedModelId);
-    sendBridgeEvent('set_model', apply1MContextSuffix(normalizedModelId, longContextEnabled));
+    // Explicit picker choices, including supplier options, are never saved-preference aliases.
+    const id = strip1MContextSuffix(modelId);
+    actions.setSelectedClaudeModel(id);
+    sendBridgeEvent('set_model', apply1MContextSuffix(id, longContextEnabled));
     return;
   }
   if (providerId === 'omp') {

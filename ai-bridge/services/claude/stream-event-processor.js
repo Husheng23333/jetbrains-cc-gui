@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
 import { emitAccumulatedUsage, mergeUsage } from '../../utils/usage-utils.js';
 import { truncateErrorContent, truncateToolResultBlock } from './message-output-filter.js';
 import {
+  deferAmbiguousDelta,
   normalizeStreamDelta,
   resolveSnapshotDelta,
   resetTurnBlockState,
   prepareAssistantSnapshotBlock,
+  takePendingDelta,
 } from './stream-delta-normalizer.js';
 
 export function emitUsageTag(msg) {
@@ -39,9 +42,75 @@ export function createTurnState(requestContext, runtime) {
   };
 }
 
+function emitLiveDelta(turnState, { kind, index, text }) {
+  const delta = normalizeStreamDelta(turnState, kind, index, text);
+  if (!delta) return;
+  if (kind === 'text') {
+    process.stdout.write(`[CONTENT_DELTA] ${JSON.stringify(delta)}\n`);
+    turnState.lastAssistantContent += delta;
+  } else {
+    process.stdout.write(`[THINKING_DELTA] ${JSON.stringify(delta)}\n`);
+    turnState.lastThinkingContent += delta;
+  }
+}
+
+/** Emit a held fragment before any later block, snapshot, or stream end. */
+export function flushPendingStreamDelta(turnState, next) {
+  const pending = takePendingDelta(turnState, next);
+  if (pending) emitLiveDelta(turnState, pending);
+}
+
+function resetAssistantMessage(turnState) {
+  resetTurnBlockState(turnState);
+  turnState.streamedKindsThisMessage = new Set();
+}
+
+/** Flush before a message or cut. Return false for an exact assistant replay after compaction. */
+export function prepareMessageOutput(msg, turnState) {
+  const compaction = (msg?.type === 'system' && msg.subtype === 'compact_boundary')
+    || (msg?.type === 'user' && msg.isCompactSummary === true);
+  // Java discards replayed marker UUIDs. Keep the matching snapshot cursor intact too.
+  if (compaction && msg.uuid) {
+    const seen = turnState.compactionIds ??= new Set();
+    if (seen.has(msg.uuid)) return true;
+    seen.add(msg.uuid);
+  }
+  if (turnState.compactionIds?.size && msg?.type === 'assistant' && msg.uuid && msg.message) {
+    // The current block cursor only remembers the last segment. Retain a
+    // per-turn fingerprint so replaying an older pair cannot rewind it.
+    // A corrected snapshot with the same UUID must still reach the cursor.
+    const records = turnState.compactedAssistantRecords ??= new Map();
+    const fingerprint = createHash('sha256').update(JSON.stringify(msg.message)).digest('hex');
+    if (records.get(msg.uuid) === fingerprint) return false;
+    records.set(msg.uuid, fingerprint);
+  }
+  if (compaction || msg?.type === 'assistant' || msg?.type === 'result') {
+    flushPendingStreamDelta(turnState);
+  }
+  if (compaction) resetAssistantMessage(turnState);
+  return true;
+}
+
 export function processStreamEvent(msg, turnState) {
   const event = msg.event;
   if (!event) return;
+
+  if (event.type === 'content_block_delta') {
+    const { delta, index } = event;
+    const kind = delta?.type === 'text_delta' ? 'text' : delta?.type === 'thinking_delta' ? 'thinking' : null;
+    if (!kind) return;
+    const text = delta[kind];
+    if (typeof text !== 'string' || !text) return;
+    const next = { kind, index, text };
+    flushPendingStreamDelta(turnState, next);
+    if (!deferAmbiguousDelta(turnState, next)) emitLiveDelta(turnState, next);
+    return;
+  }
+
+  if (event.type === 'content_block_start' || event.type === 'content_block_stop'
+      || event.type === 'message_start' || event.type === 'message_stop') {
+    flushPendingStreamDelta(turnState);
+  }
 
   if (event.type === 'message_start') {
     // Turn boundary: each assistant message (incl. every tool_use loop iteration)
@@ -49,8 +118,7 @@ export function processStreamEvent(msg, turnState) {
     // so the prior turn's accumulator / locked stream-mode cannot corrupt or
     // duplicate this turn's index-0 block (see resetTurnBlockState). Usage still
     // accumulates across turns.
-    resetTurnBlockState(turnState);
-    turnState.streamedKindsThisMessage = new Set();
+    resetAssistantMessage(turnState);
     // Emit BLOCK_RESET before subsequent deltas so the frontend can record the
     // new block's offset while retaining cumulative buffers for earlier blocks.
     // Emit it here, rather than in a delta handler, to guarantee ordering.
@@ -77,49 +145,36 @@ export function processStreamEvent(msg, turnState) {
     turnState.accumulatedUsage = mergeUsage(turnState.accumulatedUsage, event.usage);
     emitAccumulatedUsage(turnState.accumulatedUsage);
   }
-
-  if (event.type === 'content_block_delta' && event.delta) {
-    if (event.delta.type === 'text_delta' && event.delta.text) {
-      const delta = normalizeStreamDelta(turnState, 'text', event.index, event.delta.text);
-      if (delta) {
-        process.stdout.write(`[CONTENT_DELTA] ${JSON.stringify(delta)}\n`);
-        turnState.lastAssistantContent += delta;
-      }
-    } else if (event.delta.type === 'thinking_delta' && event.delta.thinking) {
-      const delta = normalizeStreamDelta(turnState, 'thinking', event.index, event.delta.thinking);
-      if (delta) {
-        process.stdout.write(`[THINKING_DELTA] ${JSON.stringify(delta)}\n`);
-        turnState.lastThinkingContent += delta;
-      }
-    }
-  }
 }
 
-export function processMessageContent(msg, turnState) {
+export function processMessageContent(msg, turnState, snapshotEmitted = false) {
   if (msg.type !== 'assistant') return;
+  flushPendingStreamDelta(turnState);
   const content = msg.message?.content;
+
+  // The full structural snapshot already sets Java's block boundaries. Its
+  // replay cursor must survive until the matching snapshot deltas arrive.
+  const resetSnapshotBlock = (kind, index, text) => {
+    if (prepareAssistantSnapshotBlock(turnState, kind, index, text, msg) && !snapshotEmitted) {
+      process.stdout.write('[BLOCK_RESET]\n');
+    }
+  };
 
   if (Array.isArray(content)) {
     for (let i = 0; i < content.length; i += 1) {
       const block = content[i];
       if (block.type === 'text') {
         const text = block.text || '';
-        if (prepareAssistantSnapshotBlock(turnState, 'text', i, text, msg)) {
-          process.stdout.write('[BLOCK_RESET]\n');
-        }
+        resetSnapshotBlock('text', i, text);
         emitSnapshotText(text, turnState, i);
       } else if (block.type === 'thinking') {
         const thinking = block.thinking || block.text || '';
-        if (prepareAssistantSnapshotBlock(turnState, 'thinking', i, thinking, msg)) {
-          process.stdout.write('[BLOCK_RESET]\n');
-        }
+        resetSnapshotBlock('thinking', i, thinking);
         emitSnapshotThinking(thinking, turnState, i);
       }
     }
   } else if (typeof content === 'string') {
-    if (prepareAssistantSnapshotBlock(turnState, 'text', 0, content, msg)) {
-      process.stdout.write('[BLOCK_RESET]\n');
-    }
+    resetSnapshotBlock('text', 0, content);
     emitSnapshotText(content, turnState, 0);
   }
 }
@@ -143,11 +198,11 @@ function emitSnapshotText(currentText, turnState, blockIndex) {
     console.log('[CONTENT]', truncateErrorContent(currentText));
     return;
   }
-  const { delta, hadPrevious, kindStreamed } = resolveSnapshotDelta(turnState, 'text', blockIndex, currentText);
+  const { delta, hadPrevious, kindStreamed, text } = resolveSnapshotDelta(turnState, 'text', blockIndex, currentText);
   if (delta && (!kindStreamed || hadPrevious)) {
     process.stdout.write(`[CONTENT_DELTA] ${JSON.stringify(delta)}\n`);
   }
-  turnState.lastAssistantContent = currentText;
+  turnState.lastAssistantContent = text;
 }
 
 /** Thinking-block counterpart to {@link emitSnapshotText}. */
@@ -156,11 +211,11 @@ function emitSnapshotThinking(thinkingText, turnState, blockIndex) {
     console.log('[THINKING]', thinkingText);
     return;
   }
-  const { delta, hadPrevious, kindStreamed } = resolveSnapshotDelta(turnState, 'thinking', blockIndex, thinkingText);
+  const { delta, hadPrevious, kindStreamed, text } = resolveSnapshotDelta(turnState, 'thinking', blockIndex, thinkingText);
   if (delta && (!kindStreamed || hadPrevious)) {
     process.stdout.write(`[THINKING_DELTA] ${JSON.stringify(delta)}\n`);
   }
-  turnState.lastThinkingContent = thinkingText;
+  turnState.lastThinkingContent = text;
 }
 
 export function processToolResultMessages(msg) {

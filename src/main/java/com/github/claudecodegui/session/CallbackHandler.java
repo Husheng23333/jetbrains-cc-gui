@@ -1,6 +1,7 @@
 package com.github.claudecodegui.session;
 
 import com.github.claudecodegui.permission.PermissionRequest;
+import com.google.gson.JsonObject;
 
 import java.util.List;
 
@@ -147,6 +148,15 @@ public class CallbackHandler {
     }
 
     /**
+     * Notify that compaction split the live assistant stream.
+     */
+    public void notifyCompactionBoundary() {
+        if (this.callback != null) {
+            this.callback.onCompactionBoundary();
+        }
+    }
+
+    /**
      * Notify of a usage update.
      */
     public void notifyUsageUpdate(int usedTokens, int maxTokens) {
@@ -200,6 +210,28 @@ public class CallbackHandler {
     public void notifyClaudeHistoryPageError(String sessionId, String message) {
         if (callback != null) {
             callback.onClaudeHistoryPageError(sessionId, message);
+        }
+    }
+
+    /**
+     * Notify of an authoritative steer receipt.
+     *
+     * @param receipt {steerId, sessionId, status, steerUuid?, rowUuid?, atResult?, reason?}
+     */
+    public void notifySteerReceipt(JsonObject receipt) {
+        if (callback != null) {
+            callback.onSteerReceipt(receipt);
+        }
+    }
+
+    /**
+     * Notify of the live runtime's steer capability.
+     *
+     * @param capabilities {sessionId, steer}
+     */
+    public void notifySteerCapabilities(JsonObject capabilities) {
+        if (callback != null) {
+            callback.onSteerCapabilities(capabilities);
         }
     }
 }

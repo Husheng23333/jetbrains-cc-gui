@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BRIDGE_READY_EVENT } from '../utils/bridgeStartup';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { bindSideQuestionSession } from '../utils/sideQuestionStore';
+import { getTranscriptIdentity, subscribeTranscript } from '../utils/sessionTransitionState';
 import { useSession } from '../contexts/SessionContext';
 import { useUIState } from '../contexts/UIStateContext';
 import { sendBridgeEvent } from '../utils/bridge';
-import { parseClaudeModelMappingEnv, setSessionClaudeModelMapping } from '../utils/claudeModelMapping';
+import { parseClaudeModelMappingEnv, setSessionClaudeModelMapping, setSessionClaudeModelMappingPending } from '../utils/claudeModelMapping';
 import { setSessionClaudeModelCatalog, type SessionClaudeModelCatalog } from '../utils/sessionClaudeModelCatalog';
 
 export interface SupplierEntry {
@@ -56,22 +59,28 @@ export interface SessionSupplierState {
 
 /** Backend owns the binding; menu choices never write a global supplier default. */
 export function useSessionSuppliers(provider: string, busy: boolean): SessionSupplierState {
-  const { currentSessionId } = useSession();
+  const transcript = useSyncExternalStore(subscribeTranscript, getTranscriptIdentity);
+  const { currentSessionId, currentSessionIdRef } = useSession();
   const { currentView } = useUIState();
   const [snapshot, setSnapshot] = useState<SupplierSnapshot | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(false);
   const requestRef = useRef('');
+  const selectionBinding = useRef<string | undefined>(undefined);
   const completeRequest = useRef<((success: boolean) => void) | null>(null);
   const responseTimer = useRef<number | undefined>(undefined);
   const snapshotRef = useRef<SupplierSnapshot | null>(null);
   const pendingRef = useRef(false);
   const refreshAfterPending = useRef(false);
   const previousBusy = useRef(busy);
+  const retryTimer = useRef<number | undefined>(undefined);
+  const refusedReads = useRef(0);
   const supported = provider === 'claude' || provider === 'codex';
 
   const finishRequest = useCallback((success: boolean) => {
     window.clearTimeout(responseTimer.current);
+    requestRef.current = '';
+    selectionBinding.current = undefined;
     pendingRef.current = false;
     setPending(false);
     completeRequest.current?.(success);
@@ -81,7 +90,9 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
   const request = useCallback((supplierId?: string, thinkingEnabled?: boolean): Promise<boolean> => {
     if (!supported) return Promise.resolve(false);
     if (pendingRef.current) {
-      if (supplierId === undefined && thinkingEnabled === undefined) refreshAfterPending.current = true;
+      if (selectionBinding.current && supplierId === undefined && thinkingEnabled === undefined) {
+        refreshAfterPending.current = true;
+      }
       return Promise.resolve(false);
     }
     if (thinkingEnabled !== undefined) {
@@ -94,29 +105,36 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
       return Promise.resolve(false);
     }
     const result = new Promise<boolean>(resolve => { completeRequest.current = resolve; });
+    window.clearTimeout(retryTimer.current);
     const requestId = crypto.randomUUID();
     requestRef.current = requestId;
+    selectionBinding.current = supplierId === undefined ? undefined : snapshotRef.current?.bindingToken;
     window.clearTimeout(responseTimer.current);
     setPending(true);
     pendingRef.current = true;
+    // A send can run in the same event as a supplier change, before React renders.
+    if (provider === 'claude') setSessionClaudeModelMappingPending(true);
     const sent = sendBridgeEvent(supplierId === undefined ? 'get_session_suppliers' : 'set_session_supplier', JSON.stringify({
-      provider, requestId, supplierId, thinkingEnabled,
-      ...(supplierId === undefined ? {} : { sessionId: snapshotRef.current?.sessionId ?? null, bindingToken: snapshotRef.current?.bindingToken }),
+      provider, requestId, supplierId, thinkingEnabled, sessionId: currentSessionId, bindingToken: selectionBinding.current,
     }));
     if (sent === false) {
       finishRequest(false);
       setError(true);
+      if (supplierId === undefined && refusedReads.current < 4) {
+        const delay = 100 * 2 ** refusedReads.current++;
+        retryTimer.current = window.setTimeout(() => { void request(); }, delay);
+      }
     } else if (pendingRef.current) {
+      refusedReads.current = 0;
       responseTimer.current = window.setTimeout(() => {
         if (requestRef.current === requestId) {
-          requestRef.current = '';
           finishRequest(false);
           setError(true);
         }
       }, 10000);
     }
     return result;
-  }, [provider, supported, finishRequest]);
+  }, [provider, currentSessionId, supported, finishRequest]);
 
   useEffect(() => {
     if (!pending && refreshAfterPending.current) {
@@ -126,18 +144,44 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
   }, [pending, request]);
 
   useEffect(() => {
+    if (provider !== 'claude') bindSideQuestionSession(null);
     if (!supported) return;
     snapshotRef.current = null;
     setSnapshot(null);
     setPending(false);
     setError(false);
+    let retriedMismatch = false;
     const receive = (payload: string) => {
+      if (currentSessionIdRef && currentSessionIdRef.current !== currentSessionId) return;
+      if (!pendingRef.current) return;
       let reply: SupplierSnapshot;
       try { reply = JSON.parse(payload) as SupplierSnapshot; } catch { return; }
-      if (reply.provider !== provider || reply.requestId !== requestRef.current) return;
+      if (!reply || transcript !== getTranscriptIdentity() || reply.provider !== provider || reply.requestId !== requestRef.current) return;
       setError(Boolean(reply.error));
       if (reply.error) {
         finishRequest(false);
+        return;
+      }
+      // An invalidated read must not publish a stale catalog or release queued work.
+      // A selection still needs its acknowledgement before the follow-up read.
+      const mismatch = (reply.sessionId ?? null) !== currentSessionId;
+      const supersededRead = refreshAfterPending.current && !selectionBinding.current;
+      if (mismatch || supersededRead) {
+        finishRequest(false);
+        setError(mismatch);
+        // A change during the corrective read still needs one fresh snapshot.
+        if (!retriedMismatch || refreshAfterPending.current) {
+          refreshAfterPending.current = false;
+          retriedMismatch = mismatch;
+          void request();
+        }
+        return;
+      }
+      retriedMismatch = false;
+      if (provider === 'claude' && (!reply.bindingToken
+        || (selectionBinding.current && selectionBinding.current !== reply.bindingToken))) {
+        finishRequest(false);
+        setError(true);
         return;
       }
       setSnapshot(reply);
@@ -147,6 +191,13 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
         provider: reply.provider, supplierId: reply.supplierId, bindingToken: reply.bindingToken, busy: reply.busy,
       } }));
       if (provider === 'claude') {
+        if (reply.bindingToken && (reply.sessionId ?? null) === currentSessionId) {
+          bindSideQuestionSession({
+            sessionId: reply.sessionId ?? null,
+            runtimeSessionEpoch: reply.bindingToken,
+            supplierId: reply.activeSupplierId ?? null,
+          });
+        }
         setSessionClaudeModelMapping(parseClaudeModelMappingEnv(reply.modelMappingEnv));
         setSessionClaudeModelCatalog(reply.modelCatalog ?? { models: [], defaultModel: null, replaceBuiltInOptions: false });
       }
@@ -158,10 +209,24 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
         if (!pendingRef.current) request();
       }
       else if (++attempts < 20) timer = window.setTimeout(load, 100);
+      else setError(true);
     };
     let timer = window.setTimeout(load, 0);
-    const refresh = () => request();
+    const onReady = () => {
+      window.clearTimeout(timer);
+      if (!snapshotRef.current && !pendingRef.current) load();
+    };
+    const refresh = () => {
+      // Refocusing can be the only notification of an external settings change.
+      if (pendingRef.current) {
+        refreshAfterPending.current = true;
+        return;
+      }
+      retriedMismatch = false;
+      void request();
+    };
     const resetBinding = () => {
+      bindSideQuestionSession(null);
       window.clearTimeout(timer);
       window.clearTimeout(responseTimer.current);
       requestRef.current = '';
@@ -174,12 +239,19 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
       setSessionClaudeModelCatalog(null);
       request();
     };
+    const cancelRetry = () => window.clearTimeout(retryTimer.current);
+    window.addEventListener('pagehide', cancelRetry);
+    window.addEventListener(BRIDGE_READY_EVENT, onReady);
     window.addEventListener('focus', refresh);
     window.addEventListener('session-suppliers-refresh', refresh);
     window.addEventListener('session-supplier-binding-changed', resetBinding);
     return () => {
       window.clearTimeout(timer);
       window.clearTimeout(responseTimer.current);
+      cancelRetry();
+      refusedReads.current = 0;
+      window.removeEventListener('pagehide', cancelRetry);
+      window.removeEventListener(BRIDGE_READY_EVENT, onReady);
       window.removeEventListener('focus', refresh);
       window.removeEventListener('session-suppliers-refresh', refresh);
       window.removeEventListener('session-supplier-binding-changed', resetBinding);
@@ -192,7 +264,7 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
       setSessionClaudeModelMapping(null);
       setSessionClaudeModelCatalog(null);
     };
-  }, [provider, currentSessionId, currentView, request, supported, finishRequest]);
+  }, [provider, currentSessionId, currentView, transcript, request, supported, finishRequest]);
 
   // A same-provider history switch can render before the effect requests the next binding.
   const current = snapshot?.provider === provider && (snapshot.sessionId ?? null) === currentSessionId ? snapshot : null;
@@ -204,7 +276,9 @@ export function useSessionSuppliers(provider: string, busy: boolean): SessionSup
   useEffect(() => {
     const changed = previousBusy.current !== busy;
     previousBusy.current = busy;
-    if (changed && window.sendToJava) request();
+    if (!changed || !window.sendToJava) return;
+    if (pendingRef.current) refreshAfterPending.current = true;
+    else void request();
   }, [busy, request]);
 
   const refresh = useCallback(() => { void request(); }, [request]);

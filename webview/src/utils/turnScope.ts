@@ -1,11 +1,13 @@
-import type { ClaudeMessage, TodoItem, SubagentInfo } from '../types';
+import type { ClaudeMessage, ClaudeRawMessage, TodoItem, SubagentInfo } from '../types';
+import { parseRawMessage } from './rawMessage';
+import { isCompactBoundaryMessage } from './messageUtils';
 
 export function isToolResultOnlyUserMessage(message: ClaudeMessage): boolean {
   if (message.type !== 'user') return false;
   if ((message.content ?? '').trim() === '[tool_result]') return true;
 
-  const raw = message.raw;
-  if (!raw || typeof raw === 'string') return false;
+  const raw = parseRawMessage(message.raw) as ClaudeRawMessage | null;
+  if (!raw) return false;
 
   const content = raw.content ?? raw.message?.content;
   if (!Array.isArray(content)) return false;
@@ -15,12 +17,52 @@ export function isToolResultOnlyUserMessage(message: ClaudeMessage): boolean {
   );
 }
 
-export function findLatestConversationTurnStart(messages: ClaudeMessage[]): number {
+/**
+ * A user row that continues a running turn instead of starting a new one:
+ * local optimistic bubbles and persisted rows both carry a steered flag.
+ *
+ * A steered row is an insert into a turn that is already running, not the start
+ * of a new one: it must not become a rewind anchor, or rewinding would cut the
+ * turn at the inserted remark instead of the original question.
+ */
+export function isSteeredUserMessage(message: ClaudeMessage): boolean {
+  if (message.type !== 'user') return false;
+  if (message.steered === true) return true;
+  const raw = message.raw;
+  if (!raw || typeof raw !== 'object') return false;
+  return raw.steered === true;
+}
+
+export function findLatestConversationTurnStart(messages: readonly ClaudeMessage[]): number {
+  return findConversationTurnStartAt(messages, messages.length - 1);
+}
+
+/** A row inserted where compaction divides the live assistant transcript. */
+export function isCompactionRow(message: ClaudeMessage): boolean {
+  if (isCompactBoundaryMessage(message)) return true;
+  if (message.type !== 'user' && message.type !== 'notification') return false;
+  const raw = typeof message.raw === 'object' ? message.raw : undefined;
+  // Claude partial summaries also carry summarizeMetadata, without the native checkpoint flag.
+  return raw?.isCompactSummary === true && !raw.codexSnapshot && !raw.codexAuthoritative
+    && (raw.summarizeMetadata as { native?: boolean } | undefined)?.native !== true;
+}
+
+/** Steers and tool results continue the same reply. Only native Codex summaries own a snapshot. */
+export function getStreamingTurnRole(message: ClaudeMessage): 'user' | 'assistant' | undefined {
+  const raw = typeof message.raw === 'object' ? message.raw : undefined;
+  if (raw?.isCompactSummary && !(raw.codexSnapshot || raw.codexAuthoritative)) return;
+  if (message.type === 'assistant') return 'assistant';
+  if (message.type === 'user' && !isToolResultOnlyUserMessage(message) && !isSteeredUserMessage(message)) return 'user';
+}
+
+/** Stop at the current prompt so a matching prefix cannot revive an older answer. */
+export function findStreamingAssistantIndex(messages: ClaudeMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
-    if (message.type !== 'user') continue;
-    if (isToolResultOnlyUserMessage(message)) continue;
-    return i;
+    if (isCompactionRow(message)) break;
+    const role = getStreamingTurnRole(message);
+    if (role === 'assistant') return message.__compactClosed === true ? -1 : i;
+    if (role === 'user') break;
   }
   return -1;
 }
@@ -52,10 +94,12 @@ export function computeStatusScopeMessages(
   return latestTurnMessages.length > 0 && latestTurnHasToolUse ? latestTurnMessages : messages;
 }
 
-function findConversationTurnStartAt(messages: ClaudeMessage[], messageIndex: number): number {
+function findConversationTurnStartAt(messages: readonly ClaudeMessage[], messageIndex: number): number {
   for (let i = Math.min(messageIndex, messages.length - 1); i >= 0; i -= 1) {
     const message = messages[i];
     if (message.type !== 'user' || isToolResultOnlyUserMessage(message)) continue;
+    // A compaction starts another assistant row under the original prompt.
+    if (isSteeredUserMessage(message) || isCompactionRow(message)) continue;
     return i;
   }
   return -1;

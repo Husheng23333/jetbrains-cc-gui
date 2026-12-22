@@ -84,6 +84,11 @@ public final class CliStatusDetector {
         return cached.result;
     }
 
+    /** Invalidate even an in-flight scan before reporting an upgrade to the settings panel. */
+    public static synchronized void invalidateCache() {
+        detectAllCache = null;
+    }
+
     private static void refreshDetectAllAsync() {
         if (!detectAllRefreshRunning.compareAndSet(false, true)) {
             return;
@@ -529,9 +534,18 @@ public final class CliStatusDetector {
         return candidates;
     }
 
+    /** Tool-specific environment variables injected into direct version probes. */
+    static Map<String, String> extraEnvFor(CliToolId tool) {
+        if (tool == CliToolId.GEMINI) {
+            // Antigravity CLI only disables its background auto-updater when set to "true" ("1" is ignored).
+            return Map.of("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        }
+        return Map.of();
+    }
+
     private static ProbeResult probe(CliToolId tool, String candidate) {
         if (tool != CliToolId.CODEX) {
-            return probe(candidate);
+            return probe(candidate, extraEnvFor(tool));
         }
         String version = probeCodexVersion(candidate);
         if (version == null) {
@@ -593,13 +607,17 @@ public final class CliStatusDetector {
     }
 
     private static ProbeResult probe(String candidate) {
+        return probe(candidate, Map.of());
+    }
+
+    private static ProbeResult probe(String candidate, Map<String, String> extraEnv) {
         // npm -g shims use a `#!/usr/bin/env node` shebang; their sibling `node`
         // (same version-manager bin dir) is not on the IDE's sparse PATH, so the
         // probe would die with exit 127 ("env: node: No such file or directory").
         String siblingBinDir = parentDirOf(candidate);
         // Prefer --version; fall back to -v for tools that only support short flag.
         for (String flag : new String[]{"--version", "-v"}) {
-            ProcessResult result = run(List.of(candidate, flag), siblingBinDir);
+            ProcessResult result = run(List.of(candidate, flag), siblingBinDir, PROBE_TIMEOUT_SECONDS, extraEnv);
             if (result.exitCode == 0 && result.stdout != null && !result.stdout.isBlank()) {
                 String version = extractVersion(result.stdout);
                 String path = resolveWhichLike(candidate);
@@ -740,6 +758,15 @@ public final class CliStatusDetector {
     }
 
     private static ProcessResult run(List<String> command, String extraBinDir, int timeoutSeconds) {
+        return run(command, extraBinDir, timeoutSeconds, Map.of());
+    }
+
+    private static ProcessResult run(
+            List<String> command,
+            String extraBinDir,
+            int timeoutSeconds,
+            Map<String, String> extraEnv
+    ) {
         Process process = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(command);
@@ -747,6 +774,9 @@ public final class CliStatusDetector {
             Map<String, String> env = pb.environment();
             // Ensure common user bin dirs are on PATH for IDE-launched processes.
             enrichPath(env, extraBinDir);
+            if (extraEnv != null && !extraEnv.isEmpty()) {
+                env.putAll(extraEnv);
+            }
             process = pb.start();
             // Bound the wait first so a hung child cannot block the probe:
             // expected output is a tiny version string that will not fill the

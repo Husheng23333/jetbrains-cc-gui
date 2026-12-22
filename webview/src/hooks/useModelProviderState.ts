@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { sendBridgeEvent } from '../utils/bridge';
+import { isTabRecoveryPending } from '../utils/sessionTransitionState';
 import {
   apply1MContextSuffix,
   GEMINI_DEFAULT_MODEL_ID,
@@ -30,6 +31,7 @@ import {
   buildThinkingUpdatePayload,
   deriveCodexAccessScopeFromMode,
   effectiveCodexSandboxFromSettings,
+  expectedCodexRuntimeSettings,
   resolveProviderModel,
   resolveProviderPermissionMode,
   selectedModelForProvider,
@@ -65,9 +67,11 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
   // ── Cross-slice state owned by the orchestrator ──
   const [currentProvider, setCurrentProvider] = useState('claude');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('default');
+  // Commit the recovered provider and permissions before releasing the input and queue.
+  const [tabRecoveryApplied, setTabRecoveryApplied] = useState(false);
   const [codexCollaborationMode, setCodexCollaborationMode] = useState<CodexCollaborationMode>('default');
-  const [codexApprovalPreset, setCodexApprovalPreset] = useState<CodexApprovalPreset>('request');
-  const [codexSandboxSelection, setCodexSandboxSelection] = useState<CodexSandboxSelection>('workspace-write');
+  const [storedCodexPreset, setCodexApprovalPreset] = useState<CodexApprovalPreset>('request');
+  const [storedCodexSandbox, setCodexSandboxSelection] = useState<CodexSandboxSelection>('workspace-write');
   const [codexSandboxSource, setCodexSandboxSource] = useState<CodexSandboxSource>('default');
   const [codexEffectiveSettings, setCodexEffectiveSettings] = useState<Record<string, unknown> | null>(null);
   const [codexSettingsPending, setCodexSettingsPending] = useState(false);
@@ -77,6 +81,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     approvalPreset: CodexApprovalPreset;
     sandboxSelection: CodexSandboxSelection;
     sandboxSource: CodexSandboxSource;
+    permissionMode: PermissionMode;
   }) => {
     const requestId = crypto.randomUUID();
     pendingCodexSettingsRequest.current = requestId;
@@ -92,11 +97,15 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
   // ('auto' = let the CLI pick its own default).
   const [selectedGeminiModel, setSelectedGeminiModel] = useState(GEMINI_DEFAULT_MODEL_ID);
 
-  // Gemini mode slot: the CLI natively supports every shared posture including
-  // plan and sandbox, so the choice is persisted un-coerced. Without a slot the
-  // mode rides the shared claude one and a provider switch away and back
-  // silently swaps the user's posture for claude's.
+  // Gemini mode slot: the CLI natively supports default/plan/acceptEdits/auto/bypassPermissions.
+  // `--sandbox` is orthogonal to the permission mode and lives in its own toggle below.
   const [geminiPermissionMode, setGeminiPermissionMode] = useState<PermissionMode>('default');
+  const [geminiSandbox, setGeminiSandbox] = useState(false);
+  const handleGeminiSandboxChange = useCallback((enabled: boolean) => {
+    if (isTabRecoveryPending()) return;
+    setGeminiSandbox(enabled);
+    sendBridgeEvent('set_gemini_sandbox', String(enabled));
+  }, []);
 
   // External-facing ref so window callbacks can read the latest provider
   // without re-binding. Mirrored in an effect (bridge callbacks fire async,
@@ -112,76 +121,6 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     pendingCodexSettingsRequest.current = null;
     setCodexSettingsPending(false);
   }, [currentProvider]);
-
-  // Native settings acknowledgements only become effective after the app
-  // server emits thread/settings/updated. Keep that boundary visible to the
-  // UI so a mid-turn selection is presented as “next turn” until confirmed.
-  useEffect(() => {
-    const handleRuntimeEvent = (event: Event) => {
-      const detail = (event as CustomEvent<Record<string, unknown>>).detail;
-      if (currentProvider !== 'codex' || !detail) return;
-      const payload = detail.payload;
-      const runtimeState = payload && typeof payload === 'object'
-        ? (payload as Record<string, unknown>).state : undefined;
-      if (detail.kind === 'runtimeReset' || (detail.kind === 'runtimeStateChanged'
-        && typeof runtimeState === 'string'
-        && ['starting', 'initializing', 'draining', 'stopped', 'failed'].includes(runtimeState))) {
-        setCodexEffectiveSettings(null);
-        return;
-      }
-      if (detail.kind !== 'thread/settings/updated'
-        || (detail.rootThreadId && detail.threadId !== detail.rootThreadId)) return;
-      setCodexEffectiveSettings(payload && typeof payload === 'object' && !Array.isArray(payload)
-        ? payload as Record<string, unknown> : null);
-      const settings = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
-      const collaboration = settings.collaborationMode as { mode?: string } | undefined;
-      const sandbox = settings.sandboxPolicy as { type?: string } | string | undefined;
-      const sandboxType = typeof sandbox === 'string' ? sandbox : sandbox?.type;
-      const expectedSandbox = { 'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess' }[codexSandboxSelection];
-      const expectedPolicy = codexApprovalPreset === 'sandboxed-auto' || codexApprovalPreset === 'full-access' ? 'never' : 'on-request';
-      const expectedReviewer = codexApprovalPreset === 'request' ? 'user' : 'auto_review';
-      const matches = collaboration?.mode === codexCollaborationMode && settings.approvalPolicy === expectedPolicy
-        && settings.approvalsReviewer === expectedReviewer && (sandboxType === expectedSandbox || sandboxType === codexSandboxSelection);
-      if (matches) pendingCodexSettingsRequest.current = null;
-      setCodexSettingsPending((pending) => pending && !matches);
-    };
-    window.addEventListener('codex-runtime-event', handleRuntimeEvent);
-    return () => window.removeEventListener('codex-runtime-event', handleRuntimeEvent);
-  }, [currentProvider, codexApprovalPreset, codexCollaborationMode, codexSandboxSelection]);
-
-  useEffect(() => {
-    const handleSettingsResponse = (event: Event) => {
-      if (currentProvider !== 'codex') return;
-      let detail: unknown = (event as CustomEvent<unknown>).detail;
-      if (typeof detail === 'string') {
-        try { detail = JSON.parse(detail); } catch { return; }
-      }
-      if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return;
-      const response = detail as Record<string, unknown>;
-      if (response.requestType !== 'codex_update_settings' || typeof response.error !== 'string'
-        || !pendingCodexSettingsRequest.current || response.requestId !== pendingCodexSettingsRequest.current) return;
-      const requested = response.requestedSettings;
-      if (!requested || typeof requested !== 'object' || Array.isArray(requested)) return;
-      const values = requested as Record<string, unknown>;
-      const expected: Record<string, string> = { collaborationMode: codexCollaborationMode,
-        approvalPreset: codexApprovalPreset, sandboxSelection: codexSandboxSelection };
-      const keys = Object.keys(expected).filter(key => Object.hasOwn(values, key));
-      // A late failure from a previous selection must not clear the current selection's pending state.
-      if (!keys.length || keys.some(key => values[key] !== expected[key])) return;
-      pendingCodexSettingsRequest.current = null;
-      setCodexSettingsPending(false);
-      const errorKey = response.error === 'Codex runtime access is inactive'
-        ? 'toast.codexSettingsRuntimeInactive'
-        : response.error === 'Codex app-server daemon is unavailable' || response.error === 'Codex bridge is unavailable'
-          ? 'toast.codexSettingsServiceUnavailable'
-          : response.error === 'Codex settings update failed' || response.error === 'Codex settings update returned no acknowledgement'
-            ? 'toast.codexSettingsUpdateFailed'
-            : null;
-      addToast(errorKey ? t(errorKey) : response.error, 'error');
-    };
-    window.addEventListener('codex-interaction-response', handleSettingsResponse);
-    return () => window.removeEventListener('codex-interaction-response', handleSettingsResponse);
-  }, [currentProvider, codexApprovalPreset, codexCollaborationMode, codexSandboxSelection, addToast, t]);
 
   // ── Provider-specific sub-hooks ──
   const claude = useClaudeProvider();
@@ -214,6 +153,104 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     codexFastMode, setCodexFastMode,
   } = codex;
 
+  // The shared snapshot may have inherited Full Auto from another tab. Resolve
+  // it during render so even the first queued turn sees the recovered scope.
+  // Plan owns its approval policy independently. Keep explicitly narrower scopes.
+  const recoveredCodex = tabRecoveryApplied && currentProvider === 'codex';
+  const recoveredAuto = recoveredCodex && codexPermissionMode === 'auto';
+  const recoveredManual = recoveredCodex && (codexPermissionMode === 'acceptEdits' || codexPermissionMode === 'default');
+  const resetDerivedAccess = recoveredManual && (codexSandboxSource === 'default'
+    || (codexSandboxSource === 'user' && storedCodexPreset === 'full-access'));
+  const codexApprovalPreset = recoveredAuto ? 'auto' : recoveredManual ? 'request' : storedCodexPreset;
+  const codexSandboxSelection = (recoveredAuto || resetDerivedAccess) && storedCodexSandbox === 'danger-full-access'
+    ? 'workspace-write' : storedCodexSandbox;
+  useLayoutEffect(() => {
+    if (!tabRecoveryApplied) return;
+    // Retire the provisional values so switching into Plan cannot revive them.
+    if (storedCodexPreset !== codexApprovalPreset) setCodexApprovalPreset(codexApprovalPreset);
+    if (storedCodexSandbox !== codexSandboxSelection) setCodexSandboxSelection(codexSandboxSelection);
+    window.__CCGUI_RECOVERY_STATE_APPLIED__ = true;
+  }, [tabRecoveryApplied, storedCodexPreset, storedCodexSandbox, codexApprovalPreset, codexSandboxSelection]);
+
+  // Native settings acknowledgements only become effective after the app
+  // server emits thread/settings/updated. Keep that boundary visible to the
+  // UI so a mid-turn selection is presented as “next turn” until confirmed.
+  useEffect(() => {
+    const handleRuntimeEvent = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown>>).detail;
+      if (currentProvider !== 'codex' || !detail) return;
+      const payload = detail.payload;
+      const runtimeState = payload && typeof payload === 'object'
+        ? (payload as Record<string, unknown>).state : undefined;
+      if (detail.kind === 'runtimeReset' || (detail.kind === 'runtimeStateChanged'
+        && typeof runtimeState === 'string'
+        && ['starting', 'initializing', 'draining', 'stopped', 'failed'].includes(runtimeState))) {
+        setCodexEffectiveSettings(null);
+        return;
+      }
+      if (detail.kind !== 'thread/settings/updated'
+        || (detail.rootThreadId && detail.threadId !== detail.rootThreadId)) return;
+      setCodexEffectiveSettings(payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? payload as Record<string, unknown> : null);
+      const settings = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+      const collaboration = settings.collaborationMode as { mode?: string } | undefined;
+      const sandbox = settings.sandboxPolicy as { type?: string } | string | undefined;
+      const sandboxType = typeof sandbox === 'string' ? sandbox : sandbox?.type;
+      const expected = expectedCodexRuntimeSettings({
+        permissionMode: codexPermissionMode,
+        collaborationMode: codexCollaborationMode,
+        approvalPreset: codexApprovalPreset,
+        sandboxSelection: codexSandboxSelection,
+      });
+      const matches = collaboration?.mode === expected.collaborationMode
+        && settings.approvalPolicy === expected.approvalPolicy
+        && settings.approvalsReviewer === expected.approvalsReviewer
+        && (sandboxType === expected.sandboxPolicyType || sandboxType === expected.sandbox);
+      if (matches) pendingCodexSettingsRequest.current = null;
+      setCodexSettingsPending((pending) => pending && !matches);
+    };
+    window.addEventListener('codex-runtime-event', handleRuntimeEvent);
+    return () => window.removeEventListener('codex-runtime-event', handleRuntimeEvent);
+  }, [currentProvider, codexPermissionMode, codexApprovalPreset, codexCollaborationMode, codexSandboxSelection]);
+
+  useEffect(() => {
+    const handleSettingsResponse = (event: Event) => {
+      if (currentProvider !== 'codex') return;
+      let detail: unknown = (event as CustomEvent<unknown>).detail;
+      if (typeof detail === 'string') {
+        try { detail = JSON.parse(detail); } catch { return; }
+      }
+      if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return;
+      const response = detail as Record<string, unknown>;
+      if (response.requestType !== 'codex_update_settings' || typeof response.error !== 'string'
+        || !pendingCodexSettingsRequest.current || response.requestId !== pendingCodexSettingsRequest.current) return;
+      const requested = response.requestedSettings;
+      if (!requested || typeof requested !== 'object' || Array.isArray(requested)) return;
+      const values = requested as Record<string, unknown>;
+      const expected: Record<string, string> = {
+        collaborationMode: codexCollaborationMode,
+        approvalPreset: codexApprovalPreset,
+        sandboxSelection: codexSandboxSelection,
+        permissionMode: codexPermissionMode,
+      };
+      const keys = Object.keys(expected).filter(key => Object.hasOwn(values, key));
+      // A late failure from a previous selection must not clear the current selection's pending state.
+      if (!keys.length || keys.some(key => values[key] !== expected[key])) return;
+      pendingCodexSettingsRequest.current = null;
+      setCodexSettingsPending(false);
+      const errorKey = response.error === 'Codex runtime access is inactive'
+        ? 'toast.codexSettingsRuntimeInactive'
+        : response.error === 'Codex app-server daemon is unavailable' || response.error === 'Codex bridge is unavailable'
+          ? 'toast.codexSettingsServiceUnavailable'
+          : response.error === 'Codex settings update failed' || response.error === 'Codex settings update returned no acknowledgement'
+            ? 'toast.codexSettingsUpdateFailed'
+            : null;
+      addToast(errorKey ? t(errorKey) : response.error, 'error');
+    };
+    window.addEventListener('codex-interaction-response', handleSettingsResponse);
+    return () => window.removeEventListener('codex-interaction-response', handleSettingsResponse);
+  }, [currentProvider, codexPermissionMode, codexApprovalPreset, codexCollaborationMode, codexSandboxSelection, addToast, t]);
+
   // The permission mode is app-level state that survives a plugin reinstall,
   // while the access scope lives in webview localStorage, which does not. When
   // the scope was never claimed explicitly (`source === 'default'`, i.e. a wiped
@@ -222,6 +259,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
   // the app-server still runs workspace-write and denies writes outside the
   // project. An explicit 'user'/'native'/'migrated' choice is never overridden.
   useEffect(() => {
+    if (isTabRecoveryPending(tabRecoveryApplied)) return;
     if (currentProvider !== 'codex' || codexSandboxSource !== 'default') {
       return;
     }
@@ -237,8 +275,8 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     setCodexSandboxSelection(derived.sandboxSelection);
     submitCodexSettings({ collaborationMode: codexCollaborationMode,
       approvalPreset: derived.approvalPreset, sandboxSelection: derived.sandboxSelection,
-      sandboxSource: codexSandboxSource });
-  }, [currentProvider, codexApprovalPreset, codexPermissionMode, codexSandboxSelection, codexSandboxSource, codexCollaborationMode, submitCodexSettings]);
+      sandboxSource: codexSandboxSource, permissionMode: codexPermissionMode });
+  }, [currentProvider, tabRecoveryApplied, codexApprovalPreset, codexPermissionMode, codexSandboxSelection, codexSandboxSource, codexCollaborationMode, submitCodexSettings]);
 
   const {
     selectedGrokModel, setSelectedGrokModel,
@@ -303,6 +341,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     setLongContextEnabled,
     setReasoningEffort,
     setClaudeUltracode,
+    setGeminiSandbox,
     setCodexFastMode,
     setDshPreset,
     setCodexCollaborationMode,
@@ -335,6 +374,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     longContextEnabled,
     reasoningEffort,
     claudeUltracode,
+    geminiSandbox,
     codexFastMode,
     dshPreset,
     codexCollaborationMode,
@@ -374,6 +414,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
   // the CLI itself and capability decisions come from the native runtime.
   const claudeSdkMeetsMinimum = sdkStatus?.['claude-sdk']?.meetsMinimumVersion;
   const handleModeSelect = useCallback((mode: PermissionMode) => {
+    if (isTabRecoveryPending()) return;
     const normalizedMode: PermissionMode = mode === 'sandbox' && currentProvider !== 'gemini'
       ? 'default'
       : mode;
@@ -408,7 +449,13 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
         sandboxSelection = 'workspace-write';
         sandboxSource = 'user';
       }
-      submitCodexSettings({ collaborationMode, approvalPreset, sandboxSelection, sandboxSource });
+      submitCodexSettings({
+        collaborationMode,
+        approvalPreset,
+        sandboxSelection,
+        sandboxSource,
+        permissionMode: normalizedMode,
+      });
       sendBridgeEvent('set_mode', normalizedMode);
       return;
     }
@@ -462,13 +509,25 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
    * the boot reconciliation from re-deriving it from the permission mode.
    */
   const handleCodexSandboxSelectionChange = useCallback((mode: CodexSandboxSelection) => {
+    if (isTabRecoveryPending()) return;
+    if (codexPermissionMode === 'auto' && mode === 'danger-full-access') {
+      addToast(t('chat.codexSandboxConflict'), 'warning');
+      return;
+    }
     setCodexSandboxSelection(mode);
     setCodexSandboxSource('user');
-    submitCodexSettings({ collaborationMode: codexCollaborationMode, approvalPreset: codexApprovalPreset,
-      sandboxSelection: mode, sandboxSource: 'user' });
-  }, [codexCollaborationMode, codexApprovalPreset, submitCodexSettings, setCodexSandboxSelection, setCodexSandboxSource]);
+    submitCodexSettings({
+      collaborationMode: codexCollaborationMode,
+      approvalPreset: codexApprovalPreset,
+      sandboxSelection: mode,
+      sandboxSource: 'user',
+      permissionMode: codexPermissionMode,
+    });
+  }, [codexCollaborationMode, codexApprovalPreset, codexPermissionMode, submitCodexSettings,
+    setCodexSandboxSelection, setCodexSandboxSource, addToast, t]);
 
   const handleModelSelect = useCallback((modelId: string) => {
+    if (isTabRecoveryPending()) return;
     if (currentProvider === 'gemini') {
       setSelectedGeminiModel(modelId);
       sendBridgeEvent('set_model', modelId);
@@ -507,6 +566,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
   ]);
 
   const handleProviderSelect = useCallback((providerId: string) => {
+    if (isTabRecoveryPending()) return;
     pendingCodexSettingsRequest.current = null;
     setCurrentProvider(providerId);
     sendBridgeEvent('set_provider', providerId);
@@ -545,6 +605,9 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
       gemini: selectedGeminiModel,
     }, longContextEnabled);
     sendBridgeEvent('set_model', newModel);
+    if (providerId === 'gemini') {
+      sendBridgeEvent('set_gemini_sandbox', String(geminiSandbox));
+    }
   }, [
     claudePermissionMode,
     codexPermissionMode,
@@ -557,6 +620,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     ompPermissionMode,
     dshPermissionMode,
     geminiPermissionMode,
+    geminiSandbox,
     selectedCodexModel,
     selectedClaudeModel,
     selectedGrokModel,
@@ -572,6 +636,7 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
   ]);
 
   const handleLongContextChange = useCallback((enabled: boolean) => {
+    if (isTabRecoveryPending()) return;
     setLongContextEnabled(enabled);
     if (currentProvider === 'claude') {
       sendBridgeEvent('set_model', apply1MContextSuffix(selectedClaudeModel, enabled));
@@ -621,7 +686,19 @@ export function useModelProviderState({ addToast, t }: UseModelProviderStateOpti
     sdkStatus,
     sdkStatusError: currentSdkStatusError,
     currentProvider, setCurrentProvider,
+    tabRecoveryApplied, setTabRecoveryApplied,
+    cliStateSetters: {
+      grok: { setSelectedModel: setSelectedGrokModel, setPermissionMode: setGrokPermissionMode },
+      kimi: { setSelectedModel: setSelectedKimiModel, setPermissionMode: setKimiPermissionMode },
+      minimax: { setSelectedModel: setSelectedMiniMaxModel, setPermissionMode: setMiniMaxPermissionMode },
+      zcode: { setSelectedModel: setSelectedZcodeModel, setPermissionMode: setZcodePermissionMode },
+      opencode: { setSelectedModel: setSelectedOpenCodeModel, setPermissionMode: setOpenCodePermissionMode },
+      pi: { setSelectedModel: setSelectedPiModel, setPermissionMode: setPiPermissionMode },
+      omp: { setSelectedModel: setSelectedOmpModel, setPermissionMode: setOmpPermissionMode },
+      dsh: { setSelectedModel: setSelectedDshModel, setPermissionMode: setDshPermissionMode },
+    },
     selectedGeminiModel, setSelectedGeminiModel, setGeminiPermissionMode,
+    geminiSandbox, setGeminiSandbox, handleGeminiSandboxChange,
     permissionMode, setPermissionMode,
     codexCollaborationMode, setCodexCollaborationMode,
     codexApprovalPreset, setCodexApprovalPreset,

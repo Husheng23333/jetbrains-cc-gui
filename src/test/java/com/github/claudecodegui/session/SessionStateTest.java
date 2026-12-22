@@ -10,6 +10,24 @@ import org.junit.Test;
 public class SessionStateTest {
 
     @Test
+    public void observerSurvivesExecutionReplacement() {
+        SessionState state = new SessionState();
+        java.util.concurrent.atomic.AtomicInteger notifications = new java.util.concurrent.atomic.AtomicInteger();
+        state.setExecutionChangeListener(notifications::incrementAndGet);
+        state.beginTurn();
+        SessionExecutionState old = state.getExecutionState();
+        state.beginTurn();
+        Assert.assertNotSame(old, state.getExecutionState());
+        int before = notifications.get();
+        state.getExecutionState().beginInteraction(state.getExecutionState().currentTurn(),
+                SessionExecutionState.WaitReason.QUESTION);
+        Assert.assertEquals(before + 1, notifications.get());
+        state.setExecutionChangeListener(null);
+        state.getExecutionState().beginTurn();
+        Assert.assertEquals(before + 1, notifications.get());
+    }
+
+    @Test
     public void claudeWorkflowModeIsIndependentOfEffortAndCanBeDisabled() {
         SessionState state = new SessionState();
         Assert.assertFalse(state.isClaudeUltracode());
@@ -26,39 +44,39 @@ public class SessionStateTest {
     }
 
     @Test
-    public void setModelMigratesRetiredSonnet47ToSonnet5() {
+    public void setModelMigratesRetiredSonnet47ToSonnet55() {
         SessionState state = new SessionState();
         // Saved by versions <= 0.5.2 where sonnet-4-7 was the default model.
         state.setModel("claude-sonnet-4-7");
-        Assert.assertEquals("claude-sonnet-5", state.getModel());
+        Assert.assertEquals("claude-sonnet-5-5", state.getModel());
     }
 
     @Test
-    public void setModelMigratesRetiredSonnet46ToSonnet5() {
+    public void setModelMigratesRetiredSonnet46ToSonnet55() {
         SessionState state = new SessionState();
         state.setModel("claude-sonnet-4-6");
-        Assert.assertEquals("claude-sonnet-5", state.getModel());
+        Assert.assertEquals("claude-sonnet-5-5", state.getModel());
     }
 
     @Test
-    public void setModelMigratesRetiredOpus48ToOpus5() {
+    public void setModelMigratesRetiredOpus48ToOpus55() {
         SessionState state = new SessionState();
         state.setModel("claude-opus-4-8");
-        Assert.assertEquals("claude-opus-5", state.getModel());
+        Assert.assertEquals("claude-opus-5-5", state.getModel());
     }
 
     @Test
     public void setModelPreserves1MSuffixWhenMigrating() {
         SessionState state = new SessionState();
         state.setModel("claude-sonnet-4-7[1m]");
-        Assert.assertEquals("claude-sonnet-5[1m]", state.getModel());
+        Assert.assertEquals("claude-sonnet-5-5[1m]", state.getModel());
     }
 
     @Test
     public void setModelLeavesLiveModelsUntouched() {
         SessionState state = new SessionState();
-        state.setModel("claude-sonnet-5");
-        Assert.assertEquals("claude-sonnet-5", state.getModel());
+        state.setModel("claude-sonnet-5-6");
+        Assert.assertEquals("claude-sonnet-5-6", state.getModel());
         state.setModel("claude-fable-5-1[1m]");
         Assert.assertEquals("claude-fable-5-1[1m]", state.getModel());
         // claude-opus-4-6 is still live and is commonly added as a custom model.
@@ -133,10 +151,10 @@ public class SessionStateTest {
     }
 
     @Test
-    public void defaultModelIsTheLiveSonnet5() {
+    public void defaultModelIsTheLiveSonnet55() {
         SessionState state = new SessionState();
         // The initial value must never be a retired id (#1678).
-        Assert.assertEquals("claude-sonnet-5", state.getModel());
+        Assert.assertEquals("claude-sonnet-5-5", state.getModel());
     }
 
     @Test
@@ -153,20 +171,23 @@ public class SessionStateTest {
     }
 
     @Test
-    public void normalizesSandboxModeToDefaultForNonGeminiProviders() {
+    public void migratesLegacySandboxModeToIndependentGeminiSandboxToggle() {
         SessionState geminiState = new SessionState();
         geminiState.setProvider("gemini");
         geminiState.setPermissionMode("sandbox");
-        Assert.assertEquals("sandbox", geminiState.getPermissionMode());
+        Assert.assertEquals("default", geminiState.getPermissionMode());
+        Assert.assertEquals(Boolean.TRUE, geminiState.getGeminiSandbox());
 
         SessionState claudeState = new SessionState();
         claudeState.setProvider("claude");
         claudeState.setPermissionMode("sandbox");
         Assert.assertEquals("default", claudeState.getPermissionMode());
+        Assert.assertNull(claudeState.getGeminiSandbox());
 
         SessionState codexState = new SessionState();
         codexState.setProvider("codex");
         codexState.setPermissionMode("sandbox");
         Assert.assertEquals("default", codexState.getPermissionMode());
+        Assert.assertNull(codexState.getGeminiSandbox());
     }
 }

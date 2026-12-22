@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, type MutableRefObject, type RefObject } from 'react';
-import type { CommandItem, FileItem, TriggerQuery } from '../types.js';
+import { registerFileAlias } from '../utils/fileReferences';
+import { writeFileDraft } from '../utils/fileTagDraft';
+import { setVirtualCursorPosition } from '../utils/virtualCursorUtils';
+import type { CommandItem, FileItem, FileTagSpan, TriggerQuery } from '../types.js';
 import { useCompletionDropdown } from './useCompletionDropdown.js';
 import { useCompletionTriggerDetection } from './useCompletionTriggerDetection.js';
 import { useInlineHistoryCompletion } from './useInlineHistoryCompletion.js';
@@ -25,14 +28,13 @@ import {
   isCommandPlaceholder,
 } from '../utils/commandCompletionUtils.js';
 import { setCursorOffset } from '../utils/selectionUtils.js';
-import { publishNativeCodexSkills, rememberNativeCodexSkill } from '../providers/dollarCommandProvider';
-import { useCodexNativeCatalog } from '../../../hooks/useCodexNativeCatalog';
+import { rememberNativeCodexSkill } from '../providers/dollarCommandProvider';
 
 interface UseChatInputCompletionsCoordinatorOptions {
   editableRef: RefObject<HTMLDivElement | null>;
   sharedComposingRef: RefObject<boolean>;
   justRenderedTagRef: RefObject<boolean>;
-  getTextContent: () => string;
+  getTextContent: (resolveFiles?: boolean, spans?: FileTagSpan[]) => string;
   pathMappingRef: MutableRefObject<Map<string, string>>;
   setCursorAfterPath: (path: string | null) => void;
   closeAllCompletionsRef: MutableRefObject<() => void>;
@@ -41,6 +43,12 @@ interface UseChatInputCompletionsCoordinatorOptions {
   onAgentSelect?: (agent: { id: string; name: string; prompt?: string } | null) => void;
   onOpenAgentSettings?: () => void;
   onOpenPromptSettings?: () => void;
+}
+
+function nativeSlashCommandProvider(query: string, signal: AbortSignal): Promise<CommandItem[]> {
+  // Other providers keep their own native command catalogs; the plugin's
+  // Claude-only /btw entry must not be injected into their pickers.
+  return slashCommandProvider(query, signal, undefined, false);
 }
 
 function replaceTextAndSync(
@@ -75,26 +83,11 @@ export function useChatInputCompletionsCoordinator({
 }: UseChatInputCompletionsCoordinatorOptions) {
   const renderFileTagsRef = useRef<() => void>(() => {});
   const isCodexProvider = currentProvider === 'codex';
-  const nativeSkills = useCodexNativeCatalog(currentProvider, '', isCodexProvider, 'skills');
-  useEffect(() => {
-    // Keep the provider in loading state until the native catalog has actually
-    // answered. Publishing an empty loading snapshot marks it as success and
-    // makes the picker show "no results" before the first RPC completes.
-    // hasPendingRequests covers the activation commit where `loading` still
-    // holds the stale render value while refresh() is already in flight.
-    if (isCodexProvider && !nativeSkills.loading && !nativeSkills.hasPendingRequests()) {
-      // A partial catalog error (one unreadable SKILL.md, a stale skill under
-      // another cwd) must not wipe the whole `$` inventory, so publish whatever
-      // the runtime did return. A failed read that produced no rows proves
-      // nothing: publishing it would both erase every skill and mark the native
-      // catalog authoritative, which permanently discards the backend-scanned
-      // list. Keep that fallback until the runtime answers with real data.
-      if (!nativeSkills.error || nativeSkills.skills.length > 0) {
-        publishNativeCodexSkills(nativeSkills.skills);
-      }
-    }
-  }, [isCodexProvider, nativeSkills.error, nativeSkills.loading, nativeSkills.skills, nativeSkills.hasPendingRequests]);
-  const defaultCommandProvider = currentProvider === 'omp' ? ompCommandProvider : slashCommandProvider;
+  const defaultCommandProvider = currentProvider === 'omp'
+    ? ompCommandProvider
+    : currentProvider === 'claude'
+      ? slashCommandProvider
+      : nativeSlashCommandProvider;
   const commandProvider = isCodexProvider ? codexCommandProvider : defaultCommandProvider;
   const commandItemConverter = isCodexProvider ? codexCommandToDropdownItem : commandToDropdownItem;
   const dollarProvider = isCodexProvider ? codexCommandProvider : dollarCommandProvider;
@@ -107,20 +100,24 @@ export function useChatInputCompletionsCoordinator({
     onSelect: (file, query) => {
       if (!editableRef.current || !query) return;
 
-      const text = getTextContent();
+      const spans: FileTagSpan[] = [];
+      const text = getTextContent(false, spans);
       const path = file.absolutePath || file.path;
       const replacement = file.type === 'directory' ? `@${path}` : `@${path} `;
       const newText = fileCompletion.replaceText(text, replacement, query);
 
       if (file.absolutePath) {
-        pathMappingRef.current.set(file.name, file.absolutePath);
-        pathMappingRef.current.set(file.path, file.absolutePath);
+        registerFileAlias(pathMappingRef.current, file.name, file.absolutePath);
+        registerFileAlias(pathMappingRef.current, file.path, file.absolutePath);
         pathMappingRef.current.set(file.absolutePath, file.absolutePath);
       }
 
-      editableRef.current.innerText = newText;
-      const cursorPos = query.start + replacement.length;
-      setCursorOffset(editableRef.current, cursorPos);
+      const delta = newText.length - text.length;
+      const retained = spans.filter(span => span.offset >= query.end
+        || span.offset + 1 + span.displayPath.length <= query.start);
+      writeFileDraft(editableRef.current, newText, retained.map(span =>
+        span.offset < query.end ? span : { ...span, offset: span.offset + delta }));
+      setVirtualCursorPosition(editableRef.current, query.start + replacement.length);
       handleInputRef.current();
       setCursorAfterPath(path);
 
@@ -136,7 +133,7 @@ export function useChatInputCompletionsCoordinator({
     toDropdownItem: commandItemConverter,
     onSelect: (command, query) => {
       if (!editableRef.current || !query || isCommandPlaceholder(command)) return;
-      if (isCodexProvider) rememberNativeCodexSkill(command);
+      if (isCodexProvider && !rememberNativeCodexSkill(command)) return;
       replaceTextAndSync(
         editableRef,
         getTextContent(),
@@ -221,7 +218,7 @@ export function useChatInputCompletionsCoordinator({
     toDropdownItem: dollarItemConverter,
     onSelect: (skill, query) => {
       if (!editableRef.current || !query || isCommandPlaceholder(skill)) return;
-      if (isCodexProvider) rememberNativeCodexSkill(skill);
+      if (isCodexProvider && !rememberNativeCodexSkill(skill)) return;
       replaceTextAndSync(
         editableRef,
         getTextContent(),
@@ -232,6 +229,16 @@ export function useChatInputCompletionsCoordinator({
       );
     },
   });
+
+  useEffect(() => {
+    if (!isCodexProvider) return;
+    const invalidate = () => {
+      commandCompletion.close();
+      dollarCommandCompletion.close();
+    };
+    window.addEventListener('codex-skill-context-reset', invalidate);
+    return () => window.removeEventListener('codex-skill-context-reset', invalidate);
+  }, [isCodexProvider, commandCompletion.close, dollarCommandCompletion.close]);
 
   const closeAllCompletions = useCallback(() => {
     fileCompletion.close();

@@ -1,3 +1,5 @@
+import { createElement } from 'react';
+import { CodexSkillsProvider } from '../../../contexts/CodexSkillsContext';
 import { renderHook } from '@testing-library/react';
 import { useChatInputCompletionsCoordinator } from './useChatInputCompletionsCoordinator.js';
 import {
@@ -22,6 +24,7 @@ vi.mock('../../../hooks/useCodexNativeCatalog', () => ({
     mcpServers: [],
     refresh: vi.fn(),
     reloadMcp: vi.fn(),
+    hasSkillResult: nativeCatalog.skills.length > 0,
     ...nativeCatalog,
   }),
 }));
@@ -88,7 +91,8 @@ function renderCoordinator(currentProvider: string) {
       closeAllCompletionsRef: { current: vi.fn() },
       handleInputRef: { current: vi.fn() },
       currentProvider,
-    })
+    }),
+    { wrapper: ({ children }) => createElement(CodexSkillsProvider, { provider: currentProvider, sessionId: 't', children }) },
   );
 }
 
@@ -187,6 +191,26 @@ describe('useChatInputCompletionsCoordinator', () => {
     expect(dollarConfig?.provider).toBe(codexCommandProvider);
     expect(slashConfig?.toDropdownItem).toBe(codexCommandToDropdownItem);
     expect(dollarConfig?.toDropdownItem).toBe(codexCommandToDropdownItem);
+  });
+
+  it('does not inject the Claude-only /btw provider into other providers', () => {
+    renderHook(() =>
+      useChatInputCompletionsCoordinator({
+        editableRef: { current: document.createElement('div') },
+        sharedComposingRef: { current: false },
+        justRenderedTagRef: { current: false },
+        getTextContent: () => '',
+        pathMappingRef: { current: new Map() },
+        setCursorAfterPath: vi.fn(),
+        closeAllCompletionsRef: { current: vi.fn() },
+        handleInputRef: { current: vi.fn() },
+        currentProvider: 'gemini',
+      })
+    );
+
+    const slashProvider = completionConfigs.find((config) => config.trigger === '/')?.provider;
+    expect(slashProvider).not.toBe(slashCommandProvider);
+    expect(slashProvider).not.toBe(codexCommandProvider);
   });
 
   it('keeps the slash-only provider for Claude', () => {

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useOmpRoles } from './hooks/providers/useCliModels';
 import {
@@ -8,16 +8,22 @@ import {
 } from './hooks';
 import type { MessageListRevealHandle } from './components/ConversationSearch/types';
 import { ToastContainer } from './components/Toast';
+import { CliUpdateProvider } from './components/CliUpdate/CliUpdateProvider';
 import { AppHeader } from './components/AppHeader';
 import { AppSettingsOverlay } from './components/AppSettingsOverlay';
 import { AppChatArea } from './components/AppChatArea';
+import { RequestJournalProvider } from './components/RequestJournal';
 import { AppDialogMounts } from './components/AppDialogMounts';
+import SideQuestionPanel from './components/SideQuestionPanel';
 import { useUIState } from './contexts/UIStateContext';
 import { DEFAULT_PERMISSION_DIALOG_TIMEOUT_SECONDS } from './utils/permissionDialogTimeout';
 import { createApplyHistoryModel } from './applyHistoryModel';
 import { useAppGlobalEffects } from './useAppGlobalEffects';
 import { useAppChatController } from './useAppChatController';
+import { CodexSkillsProvider } from './contexts/CodexSkillsContext';
 import { SubagentStateContext } from './contexts/SubagentContext';
+import { ModelConfigTogglesContext } from './contexts/ModelConfigTogglesContext';
+import { installChatZoomGestures } from './utils/chatZoomGesture';
 
 const App = () => {
   const { t } = useTranslation();
@@ -26,6 +32,10 @@ const App = () => {
   // everything else from UIStateContext is consumed inside the extracted
   // components/hooks (same convention as ChatScreen / AppDialogs).
   const { toasts, dismissToast, currentView, setCurrentView, addToast } = useUIState();
+  useLayoutEffect(() => {
+    if (currentView === 'chat') return installChatZoomGestures();
+  }, [currentView]);
+
   useLayoutEffect(() => {
     // Remount the chat input before the backend replays pending reviews.
     // Settings replaces the chat subtree, so its input callbacks are absent.
@@ -42,9 +52,8 @@ const App = () => {
   const userCollapsedRef = useRef(false);
   const [, forceStatusUpdate] = useState(0);
 
-  // Message anchor node registry for anchor rail navigation
+  // Message anchor node registry for the turn directory
   const messageNodeMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const [anchorCollapsedCount, setAnchorCollapsedCount] = useState(0);
   const handleMessageNodeRef = useCallback((id: string, node: HTMLDivElement | null) => {
     if (node) { messageNodeMapRef.current.set(id, node); }
     else { messageNodeMapRef.current.delete(id); }
@@ -73,14 +82,17 @@ const App = () => {
   // ── Chat orchestration: scroll/streaming, session management, bridge window
   // callbacks, message processing/sending, queue, computations, rewind ──
   const {
-    sessionTitle, mergedMessages, getMessageText, getContentBlocks,
+    cliUpdateBusy, sessionTitle, mergedMessages, getMessageText, getContentBlocks,
     findToolResult, getToolResultRaw, subagents, allSubagents, globalTodos,
     filteredFileChanges, rewindableMessages,
     subagentHistoryCtxValue, sessionIdCtxValue,
     startupHistoryLoadState,
-    chatInputRef, messagesContainerRef, messagesEndRef, inputAreaRef, isAutoScrollingRef,
-    handleUndoFile, onDiscardAll, handleKeepAll,
-    handleSubmit, interruptSession, messageQueue, dequeueMessage, handleEditQueuedMessage, reorderMessageQueue,
+    chatInputRef, messagesContainerRef, messagesEndRef, inputAreaRef, isAutoScrollingRef, isUserAtBottomRef,
+    fileUndo, handleKeepAll,
+    handleSubmit, interruptSession, messageQueue, queueRecovery, dequeueMessage, handleEditQueuedMessage, reorderMessageQueue,
+    requeueMessageQueue,
+    canSteer, handleSteerFromQueue,
+    handleSendQueuedMessage,
     handleOpenRewindSelectDialog, handleNavigateToProviderSettings, wrappedHandleProviderSelect,
     createNewSession, loadHistorySession, deleteHistorySession, deleteHistorySessions,
     exportHistorySession, toggleFavoriteSession, updateHistoryTitle,
@@ -92,13 +104,20 @@ const App = () => {
     codexCompactionPending,
     codexCompactionStartedAt,
     codexTurnActive,
+    claudeFollowUpActive,
   } = useAppChatController({ model, applyHistoryModel, setPermissionDialogTimeoutSeconds });
 
   const statusPanelExpanded = !userCollapsedRef.current;
+  const modelConfigTogglesCtxValue = useMemo(() => ({
+    geminiSandbox: model.geminiSandbox,
+    onGeminiSandboxChange: model.handleGeminiSandboxChange,
+  }), [model.geminiSandbox, model.handleGeminiSandboxChange]);
 
   // ── Render ──
   return (
     <SubagentStateContext.Provider value={allSubagents}>
+      <ModelConfigTogglesContext.Provider value={modelConfigTogglesCtxValue}>
+      <RequestJournalProvider>
       <ToastContainer messages={toasts} onDismiss={dismissToast} />
       <AppHeader
         sessionTitle={sessionTitle}
@@ -109,6 +128,9 @@ const App = () => {
         canRegenerateTitle={model.currentProvider === 'claude'}
       />
 
+      <CodexSkillsProvider provider={model.currentProvider} sessionId={sessionIdCtxValue.currentSessionId}>
+      <CliUpdateProvider provider={model.currentProvider} sessionId={sessionIdCtxValue.currentSessionId}
+        busy={cliUpdateBusy} chat={currentView === 'chat'}>
       {currentView === 'settings' ? (
         <AppSettingsOverlay
           currentProvider={model.currentProvider}
@@ -120,6 +142,7 @@ const App = () => {
           onAutoOpenFileEnabledChange={model.handleAutoOpenFileEnabledChange}
           permissionDialogTimeoutSeconds={permissionDialogTimeoutSeconds}
           onPermissionDialogTimeoutChange={setPermissionDialogTimeoutSeconds}
+          codexPermissionMode={model.codexPermissionMode}
           codexSandboxSelection={model.codexSandboxSelection}
           codexSandboxSource={model.codexSandboxSource}
           codexSandboxEffective={model.codexEffectiveSandbox}
@@ -147,13 +170,11 @@ const App = () => {
           userCollapsedRef={userCollapsedRef}
           messageListRef={messageListRef}
           isAutoScrollingRef={isAutoScrollingRef}
-          anchorCollapsedCount={anchorCollapsedCount}
-          setAnchorCollapsedCount={setAnchorCollapsedCount}
+          isUserAtBottomRef={isUserAtBottomRef}
           onMessageNodeRef={handleMessageNodeRef}
           statusPanelExpanded={statusPanelExpanded}
           forceStatusUpdate={forceStatusUpdate}
-          onUndoFile={handleUndoFile}
-          onDiscardAll={onDiscardAll}
+          fileUndo={fileUndo}
           onKeepAll={handleKeepAll}
           onSubmit={handleSubmit}
           onInterrupt={interruptSession}
@@ -196,14 +217,20 @@ const App = () => {
           onAutoOpenFileEnabledChange={model.handleAutoOpenFileEnabledChange}
           onLongContextChange={model.handleLongContextChange}
           messageQueue={messageQueue}
+          queueRecovery={queueRecovery}
           onRemoveFromQueue={dequeueMessage}
+          onSendFromQueue={handleSendQueuedMessage}
           onEditFromQueue={handleEditQueuedMessage}
           onReorderQueue={reorderMessageQueue}
+          onRequeue={requeueMessageQueue}
+          onSteer={handleSteerFromQueue}
+          canSteer={canSteer}
           codexPlan={codexPlan}
           codexPlanExecutionPending={codexPlanExecutionPending}
           codexCompactionPending={codexCompactionPending}
           codexCompactionStartedAt={codexCompactionStartedAt}
           codexTurnActive={codexTurnActive}
+          claudeFollowUpActive={claudeFollowUpActive}
           onExecuteCodexPlan={onExecuteCodexPlan}
           onContinueCodexPlan={onContinueCodexPlan}
           onLoadSession={loadHistorySession}
@@ -217,6 +244,8 @@ const App = () => {
           onConvertToCliSession={convertToCliSession}
         />
       )}
+      </CliUpdateProvider>
+      </CodexSkillsProvider>
 
       <AppDialogMounts
         showNewSessionConfirm={showNewSessionConfirm}
@@ -234,6 +263,14 @@ const App = () => {
         permissionDialogTimeoutSeconds={permissionDialogTimeoutSeconds}
         onModeSelect={model.handleModeSelect}
       />
+      {currentView !== 'settings' ? (
+        <SideQuestionPanel
+          selectedModel={model.selectedModel}
+          longContextEnabled={model.longContextEnabled}
+        />
+      ) : null}
+      </RequestJournalProvider>
+      </ModelConfigTogglesContext.Provider>
     </SubagentStateContext.Provider>
   );
 };

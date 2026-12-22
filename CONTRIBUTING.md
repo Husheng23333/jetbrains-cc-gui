@@ -1,10 +1,21 @@
 ### Language norms（语言规范）
 
-In order to ensure the continuous development of this project, English will be the main development language for international communication
-The original Chinese annotations, PR submission records, etc. will gradually be changed to English in the future
+Use English for new code comments, PR titles and PR descriptions. Gradually translate existing Chinese comments as you update the code.
 
-为了本项目持续发展，后续开发统一使用英文为主要开发语言，以进行国际交流
-原有中文注释，PR提交记录等，后续逐渐变更为英文
+新增代码注释、PR 标题和描述请使用英文。修改代码时，请逐步将原有中文注释译成英文。
+
+#### Commit messages（提交信息规范）
+
+Every new commit message must be **entirely in English**, including the subject, body and any footer notes. Before committing, review AI-generated drafts and translate any Chinese text. When squashing or merging a PR, check the final message for text copied from the PR or earlier commits.
+
+新提交的标题、正文和尾部说明**必须全部使用英文**。提交前请检查 AI 生成的草稿，将中文内容译成英文。合并 PR 或压缩提交时，也要检查从 PR 或历史提交中自动带入的文字。
+
+Prefer `type(scope): summary` with a short imperative summary. An English prefix alone is insufficient.
+
+推荐使用 `type(scope): summary` 格式，用简短的英文祈使句概括改动。仅用英文写类型和范围、用中文写摘要，仍不符合规范。
+
+- ✅ `fix(remote): sync sessions after reconnecting`
+- ❌ `fix(remote): 重连后同步会话`
 
 ---
 
@@ -41,6 +52,14 @@ v0.1.5-beta1，v0.1.5-beta2，v0.1.5-beta3，..... 直到 v0.1.5
 - 未经批准的提交将阻塞合并，并可能被直接关闭。测试通过、构建成功、存在公开文档或模仿已有服务商，均不能作为放行理由。
 - 已获批准的方案必须说明服务所有者、用途、精确目标主机、认证流程、传输的数据类别、隐私影响及用户可见行为。批准一个主机不代表批准其他主机或后续端点变更。
 - 本规范同样约束通过生成配置、重定向、回退主机和运行时动态值间接引入端点的行为。普通文档超链接不属于服务端点，除非程序实际通过它进行网络通信。
+
+---
+
+### UI prototypes（交互设计稿）
+
+Check the [prototype index](docs/prototypes/README.md) before creating a design. Use one `docs/prototypes/YYYY-MM-DD-<feature>/` directory per request. Keep the current interactive design at `index.html` and update the index in the same change. Link the entry from the relevant issue or PR.
+
+新增设计稿前先查[交互设计稿索引与规范](docs/prototypes/README.md)。每个需求使用一个 `docs/prototypes/YYYY-MM-DD-<feature>/` 目录，当前交互稿固定为 `index.html`。新增或调整设计时同步更新索引，并在相关 Issue 或 PR 中附上入口。
 
 ---
 

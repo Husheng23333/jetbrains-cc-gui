@@ -1,4 +1,6 @@
-import { useCallback, useContext, useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { getDraftIdentity, getTranscriptIdentity, subscribeTranscript } from '../../../utils/sessionTransitionState';
+import { LINE_SUFFIX, registerFileAlias } from '../utils/fileReferences';
 import type { TFunction } from 'i18next';
 import type {
   Attachment,
@@ -122,17 +124,19 @@ export function useChatInputController({
     [externalAttachments],
   );
 
-  // Reset draft attachments + clear JCEF ghosting when the session changes, so
-  // attachments don't drift into a new conversation and leave stale thumbnails.
-  // SessionContext is read null-safely so this component still mounts in tests
-  // without a SessionProvider.
+  // Attachments and pending pastes follow the editable draft. Reviews belong
+  // to the original session even when the user takes the draft to another CLI.
+  const draftIdentity = useSyncExternalStore(subscribeTranscript, getDraftIdentity);
   const sessionCtx = useContext(SessionContext);
   const artifactReviews = useArtifactReviews();
   const reviewSessionRef = useRef(sessionCtx?.currentSessionId ?? null);
   useEffect(() => {
     const next = sessionCtx?.currentSessionId ?? null;
     // null -> first assigned ID is the same conversation, not a session reset.
-    if (reviewSessionRef.current !== null && reviewSessionRef.current !== next) artifactReviews.reset();
+    if (reviewSessionRef.current !== null && reviewSessionRef.current !== next) {
+      pathMappingRef.current.clear();
+      artifactReviews.reset();
+    }
     reviewSessionRef.current = next;
   }, [sessionCtx?.currentSessionId, artifactReviews.reset]);
   const clearInternalAttachments = useCallback(() => {
@@ -140,7 +144,7 @@ export function useChatInputController({
     clearAttachmentsDraft?.();
   }, [setInternalAttachments, clearAttachmentsDraft]);
   useResetAttachmentsOnSessionChange({
-    currentSessionId: sessionCtx?.currentSessionId ?? null,
+    currentSessionId: draftIdentity,
     isControlled: externalAttachments !== undefined,
     clearInternalAttachments,
   });
@@ -190,6 +194,17 @@ export function useChatInputController({
     onOpenPromptSettings,
   });
 
+  // Existing file chips carry their own paths. Drop old lookup aliases even
+  // when the draft survives a CLI switch between two anonymous chats.
+  useLayoutEffect(() => {
+    let identity = getTranscriptIdentity();
+    return subscribeTranscript(() => {
+      if (identity === getTranscriptIdentity()) return;
+      identity = getTranscriptIdentity();
+      pathMappingRef.current.clear();
+    });
+  }, [pathMappingRef]);
+
   // Tooltip hook
   const { tooltip, handleMouseOver, handleMouseLeave } = useTooltip({
     containerRef: editableRef,
@@ -214,15 +229,29 @@ export function useChatInputController({
     renderFileTags: renderTagsNowIfSafe,
     setHasContent,
     setInternalAttachments,
-    currentSessionId: sessionCtx?.currentSessionId ?? null,
+    currentSessionId: draftIdentity,
     onInput: notifyInput,
     closeAllCompletions,
     handleInput,
     flushInput: flushPendingInput,
   });
 
+  // Attachments stay retired with the old session; only the typed text returns, and never over new input.
+  const restoreSubmittedText = useCallback((content: string) => {
+    const editable = editableRef.current;
+    if (!editable || getTextContent().replace(/[\u200B-\u200D\uFEFF]/g, '').trim()) return;
+    editable.innerText = content;
+    setHasContent(!!content.trim());
+    invalidateCache();
+    adjustHeight();
+    renderTagsNowIfSafe();
+    // Publish it so the persisted draft survives a webview reload.
+    notifyInput(content);
+  }, [getTextContent, invalidateCache, adjustHeight, renderTagsNowIfSafe, notifyInput]);
+
   const handleSubmit = useSubmitHandler({
     getTextContent,
+    extractFileTags,
     captureReviewSubmission: artifactReviews.captureSubmission,
     invalidateCache,
     attachments,
@@ -243,6 +272,7 @@ export function useChatInputController({
     promptCompletion,
     dollarCommandCompletion,
     recordInputHistory,
+    restoreText: restoreSubmittedText,
     onSubmit,
     onInstallSdk,
     addToast,
@@ -298,6 +328,15 @@ export function useChatInputController({
     canApplyAttachments: canApplyDraftAttachments,
     hasPendingImagePastes,
     renderTags: renderTagsNowIfSafe,
+    restoreFileReferences: references => {
+      // Existing chips already carry their own targets. Later selections must
+      // not turn plain text in an older draft into new file references.
+      pathMappingRef.current.clear();
+      for (const [display, absolute] of Object.entries(references)) {
+        registerFileAlias(pathMappingRef.current, display, absolute);
+        registerFileAlias(pathMappingRef.current, display.replace(LINE_SUFFIX, ''), absolute);
+      }
+    },
     inlineCompletion,
     handleInput,
     ctxMenu,
