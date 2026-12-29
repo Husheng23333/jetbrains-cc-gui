@@ -1,4 +1,5 @@
 import favoritesService from '../favorites-service.cjs';
+import { AsyncResource } from 'node:async_hooks';
 import { applyCodexFavorites, readFavoriteCodexThreads } from './codex-history-metadata.js';
 import { filterAvailableCodexThreads } from './codex-history-availability.js';
 import { buildSessionCodexConfig, resolveSessionCodexModel } from '../../config/session-supplier.js';
@@ -106,12 +107,13 @@ function markerLine(text) {
 }
 
 function captureOperationMarkers(operation) {
-  operation.emitter = (event) => {
+  // The app-server reader is shared, but these markers belong to this operation.
+  operation.emitter = AsyncResource.bind((event) => {
     if (typeof event === 'string') markerLine(event);
     else if (event?.marker === 'OPERATION_DONE') {
       markerLine(`[MESSAGE_END] ${JSON.stringify({ clientOperationId: event.clientOperationId })}`);
     }
-  };
+  });
 }
 
 // =============================================================================
@@ -930,6 +932,78 @@ function serviceAwaitingReply(stdinData) {
     throw interactionNotPending('Codex is no longer waiting for this answer');
   }
   return service;
+}
+
+/**
+ * A steer refusal the host can act on.
+ *
+ * The reason is part of the steer receipt contract the webview localizes, so
+ * it must name the outcome (no live turn, dead runtime) instead of an internal
+ * error code.
+ */
+function steerRejected(reason, message) {
+  const error = new Error(message);
+  error.code = reason;
+  return error;
+}
+
+/** Control operation (bypasses queue): inject a message into the active turn. */
+export async function codexSteerPersistent(stdinData) {
+  const service = getServiceOrNull(stdinData);
+  if (!service) {
+    throw steerRejected('runtime_closed', 'codex runtime is not connected for this session');
+  }
+  const steerKey = stdinData.steerId?.trim();
+  if (!steerKey || !stdinData.sessionEpoch || !stdinData.sessionId || stdinData.sessionId !== stdinData.threadId
+      || !stdinData.turnId || stdinData.sessionEpoch !== service.sessionEpoch) {
+    throw steerRejected('no_active_turn', 'Incomplete or stale Codex steer target');
+  }
+  if (stdinData.skills != null && (!Array.isArray(stdinData.skills) || stdinData.skills.length)) {
+    throw steerRejected('skill_requires_turn', 'Codex skills require a new turn');
+  }
+  const attachments = stdinData.attachments ?? [];
+  if (!Array.isArray(attachments) || attachments.some(file => typeof file?.path !== 'string' || !file.path.trim())) {
+    throw steerRejected('attachment_failed', 'Invalid Codex image attachment');
+  }
+  let steered;
+  try {
+    steered = await service.steerActiveTurn({
+      threadId: typeof stdinData?.threadId === 'string' ? stdinData.threadId.trim() : '',
+      turnId: typeof stdinData?.turnId === 'string' ? stdinData.turnId.trim() : '',
+      text: stdinData?.message,
+      attachments,
+      steerUuid: steerKey,
+      sessionId: stdinData?.sessionId,
+    });
+  } catch (error) {
+    if (error?.phase === 'notWritten' || error?.code === 'RPC_ERROR') {
+      throw steerRejected('no_active_turn', 'Codex refused the steer');
+    }
+    // A lost response may follow a successful write. Never retry it automatically.
+    return { accepted: true, steerId: steerKey, steerUuid: steerKey, deliveryUnconfirmed: true };
+  }
+  if (!steered) {
+    throw steerRejected('no_active_turn', 'Codex has no active turn that can accept a steer');
+  }
+  // Delivery is reported separately by the scoped native item or the turn terminal.
+  return { accepted: true, steerId: steerKey, steerUuid: steerKey };
+}
+
+/** Capability probe (bypasses queue): only an active native turn can steer. */
+export function codexGetCapabilities(stdinData) {
+  const service = getServiceOrNull(stdinData);
+  const active = !!(service && service.canSteerActiveTurn({
+    threadId: stdinData?.sessionId || stdinData?.threadId || '',
+    turnId: typeof stdinData?.turnId === 'string' ? stdinData.turnId.trim() : '',
+  }));
+  // The probe answers name the active turn, so the webview can tell a fresh
+  // answer from a stale one that arrives after the turn changed.
+  const operation = service?.activeOperationId ? service.operations?.get(service.activeOperationId) : null;
+  return {
+    steer: active,
+    threadId: operation?.threadId ?? '',
+    turnId: operation?.nativeTurnId ?? '',
+  };
 }
 
 /** Control operation (bypasses queue): reply to a native interaction. */

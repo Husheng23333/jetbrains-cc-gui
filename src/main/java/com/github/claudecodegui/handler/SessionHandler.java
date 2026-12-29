@@ -5,7 +5,7 @@ import com.github.claudecodegui.handler.core.HandlerContext;
 
 import com.github.claudecodegui.session.ClaudeSession;
 import com.github.claudecodegui.bridge.NodeDetector;
-import com.github.claudecodegui.model.NodeDetectionResult;
+import com.github.claudecodegui.i18n.ClaudeCodeGuiBundle;
 import com.github.claudecodegui.notifications.ClaudeNotifier;
 import com.github.claudecodegui.session.SessionState;
 import com.github.claudecodegui.session.TurnSendPreferences;
@@ -24,8 +24,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -59,12 +60,10 @@ public class SessionHandler extends BaseMessageHandler {
             // Note: create_new_session should not be handled here; it should be handled by ClaudeSDKToolWindow.createNewSession()
     };
 
-    /**
-     * Sends accepted from the webview whose turn has not begun yet. The Node
-     * check runs first and may take seconds; the session still reports the
-     * previous turn's idle state until send() begins the new turn.
-     */
-    private final AtomicInteger sendsBeforeTurnStart = new AtomicInteger();
+    private final SessionSendPreflight sendPreflight;
+
+    // Chain only dispatch calls. Waiting for receipts would block later steers.
+    private final Map<String, CompletableFuture<Void>> steerTails = new ConcurrentHashMap<>();
 
     private final Runnable clearPendingPermissions;
 
@@ -75,23 +74,35 @@ public class SessionHandler extends BaseMessageHandler {
         private final String steerId;
         private final String text;
         private final List<ClaudeSession.Attachment> attachments;
+        private final List<String> fileTagPaths;
         private final String sessionId;
         private final String runtimeSessionEpoch;
+        private final String threadId;
+        private final String turnId;
+        private final com.google.gson.JsonArray skills;
         private final ClaudeSession session;
 
         SteerRequest(
                 String steerId,
                 String text,
                 List<ClaudeSession.Attachment> attachments,
+                List<String> fileTagPaths,
                 String sessionId,
                 String runtimeSessionEpoch,
+                String threadId,
+                String turnId,
+                com.google.gson.JsonArray skills,
                 ClaudeSession session
         ) {
             this.steerId = steerId;
             this.text = text;
             this.attachments = attachments;
+            this.fileTagPaths = fileTagPaths;
             this.sessionId = sessionId;
             this.runtimeSessionEpoch = runtimeSessionEpoch;
+            this.threadId = threadId;
+            this.turnId = turnId;
+            this.skills = skills;
             this.session = session;
         }
 
@@ -106,6 +117,26 @@ public class SessionHandler extends BaseMessageHandler {
         /** Attachments to carry, or null when the payload had none. */
         public List<ClaudeSession.Attachment> getAttachments() {
             return attachments;
+        }
+
+        /** Selected file references for Codex context injection, or null. */
+        public List<String> getFileTagPaths() {
+            return fileTagPaths;
+        }
+
+        /** Selected Codex skill identities, or null when none were selected. */
+        public com.google.gson.JsonArray getSkills() {
+            return skills;
+        }
+
+        /** Native thread captured at click time, or null. */
+        public String getThreadId() {
+            return threadId;
+        }
+
+        /** Native turn captured at click time, or null. */
+        public String getTurnId() {
+            return turnId;
         }
 
         public String getSessionId() {
@@ -128,6 +159,7 @@ public class SessionHandler extends BaseMessageHandler {
 
     public SessionHandler(HandlerContext context, Runnable clearPendingPermissions) {
         super(context);
+        this.sendPreflight = new SessionSendPreflight(context);
         this.clearPendingPermissions = clearPendingPermissions;
     }
 
@@ -141,18 +173,18 @@ public class SessionHandler extends BaseMessageHandler {
         switch (type) {
             case "send_message":
                 LOG.debug("[SessionHandler] 处理: send_message");
-                handleSendMessage(content);
+                handleSendMessage(content, sendPreflight.capture());
                 return true;
             case "send_message_with_attachments":
                 LOG.debug("[SessionHandler] 处理: send_message_with_attachments");
-                handleSendMessageWithAttachments(content);
+                handleSendMessageWithAttachments(content, sendPreflight.capture());
                 return true;
             case "steer_message":
                 LOG.debug("[SessionHandler] 处理: steer_message");
                 handleSteerMessage(content);
                 return true;
             case "steerCapabilitiesRequest":
-                handleSteerCapabilitiesRequest();
+                handleSteerCapabilitiesRequest(content);
                 return true;
             case "interrupt_session":
                 LOG.debug("[SessionHandler] 处理: interrupt_session");
@@ -163,7 +195,7 @@ public class SessionHandler extends BaseMessageHandler {
                 handleRestartSession();
                 return true;
             case "sync_loading_state":
-                handleSyncLoadingState();
+                sendPreflight.syncLoadingState();
                 return true;
             case "sync_completion_title":
                 this.handleSyncCompletionTitle(content);
@@ -174,61 +206,10 @@ public class SessionHandler extends BaseMessageHandler {
     }
 
     /**
-     * Resolves the cached Node.js version, attempting recovery when the cache is stale.
-     * If the version is absent but a cached path exists, re-verifies the path to restore
-     * the detection result (e.g. after a new window resets the cache via setNodeExecutable).
-     *
-     * @return the Node.js version string, or null if detection fails entirely
-     */
-    private String resolveNodeVersion() {
-        String nodeVersion = context.getClaudeSDKBridge().getCachedNodeVersion();
-        if (nodeVersion != null) {
-            return nodeVersion;
-        }
-        // Version absent — try to recover using the cached path (path may still be valid).
-        String cachedPath = context.getClaudeSDKBridge().getCachedNodePath();
-        if (cachedPath == null || cachedPath.isEmpty()) {
-            return null;
-        }
-        LOG.info("[SessionHandler] Node version cache miss, re-verifying path: " + cachedPath);
-        NodeDetectionResult recovery = context.getClaudeSDKBridge().verifyAndCacheNodePath(cachedPath);
-        if (recovery != null && recovery.isFound()) {
-            return recovery.getNodeVersion();
-        }
-        return null;
-    }
-
-    /**
-     * Validates the Node.js version and reports failures to the webview. Must
-     * run on a pooled thread: the cache-miss recovery in resolveNodeVersion
-     * spawns probe processes with up to 5s waits, and message dispatch enters
-     * this handler synchronously on the JCEF UI thread — an inline call would
-     * freeze the webview on the first send after a cache reset.
-     */
-    private boolean ensureNodeVersionReady() {
-        String nodeVersion = resolveNodeVersion();
-        if (nodeVersion == null) {
-            ApplicationManager.getApplication().invokeLater(() -> {
-                callJavaScript("addErrorMessage", escapeJs("未检测到有效的 Node.js 版本，请在设置中配置或重新打开工具窗口。"));
-            });
-            return false;
-        }
-        if (!NodeDetector.isVersionSupported(nodeVersion)) {
-            int minVersion = NodeDetector.MIN_NODE_MAJOR_VERSION;
-            ApplicationManager.getApplication().invokeLater(() -> {
-                callJavaScript("addErrorMessage", escapeJs(
-                        "Node.js 版本过低 (" + nodeVersion + ")，插件需要 v" + minVersion + " 或更高版本才能正常运行。请在设置中配置正确的 Node.js 路径。"));
-            });
-            return false;
-        }
-        return true;
-    }
-
-    /**
      * Send message to Claude
      * [FIX] Now parses JSON format to extract text, agent info and file tags
      */
-    private void handleSendMessage(String content) {
+    private void handleSendMessage(String content, SessionSendPreflight.Target target) {
 
         // [FIX] Parse JSON format to extract text, agent info and file tags
         String prompt;
@@ -274,65 +255,14 @@ public class SessionHandler extends BaseMessageHandler {
             prompt = content;
         }
 
-        final String finalPrompt = prompt;
-        final String finalAgentPrompt = agentPrompt;
-        final java.util.List<String> finalFileTagPaths = fileTagPaths;
-        final TurnSendPreferences finalPreferences =
-                preferences.withResolvedClaudeUltracode(context.getSession().isClaudeUltracode());
-
-        runSendTask(() -> {
-            if (!ensureNodeVersionReady()) {
-                return;
-            }
-            String currentWorkingDir = determineWorkingDirectory();
-            String previousCwd = context.getSession().getCwd();
-
-            if (!currentWorkingDir.equals(previousCwd)) {
-                context.getSession().setCwd(currentWorkingDir);
-                LOG.info("[SessionHandler] Updated working directory: " + currentWorkingDir);
-            }
-
-            // Capture project for use in async callbacks
-            var project = context.getProject();
-            if (project != null) {
-                ClaudeNotifier.setWaiting(project);
-            }
-
-            // [FIX] Pass agent prompt and file tags directly to session
-            context.getSession().sendWithPreferences(
-                            finalPrompt, null, finalAgentPrompt, finalFileTagPaths, finalPreferences)
-                .thenRun(() -> {
-                    // Claude now triggers success on actual stream_end callback.
-                    // Codex has no stream_end event, keep success trigger at completion.
-                    var session = context.getSession();
-                    if (project != null
-                            && "codex".equals(session.getProvider())
-                            && !session.isManuallyInterrupted()) {
-                        ClaudeNotifier.showSuccess(
-                            project,
-                            ClaudeNotifier.buildTitleFromSession(session),
-                            ClaudeNotifier.buildPreviewFromSession(session, "Task completed"),
-                            context.notificationSource());
-                    }
-                })
-                .exceptionally(ex -> {
-                    LOG.error("Failed to send message", ex);
-                    if (project != null) {
-                        ClaudeNotifier.showError(project, "Task failed: " + ex.getMessage());
-                    }
-                    ApplicationManager.getApplication().invokeLater(() -> {
-                        callJavaScript("addErrorMessage", escapeJs("发送失败: " + ex.getMessage()));
-                    });
-                    return null;
-                    });
-        });
+        submitMessage(target, prompt, null, agentPrompt, fileTagPaths, preferences);
     }
 
     /**
      * Send message with attachments.
      * [FIX] Now extracts agent info and file tags from payload.
      */
-    private void handleSendMessageWithAttachments(String content) {
+    private void handleSendMessageWithAttachments(String content, SessionSendPreflight.Target target) {
         try {
             Gson gson = new Gson();
             JsonObject payload = gson.fromJson(content, JsonObject.class);
@@ -386,91 +316,57 @@ public class SessionHandler extends BaseMessageHandler {
             }
 
             TurnSendPreferences preferences = extractTurnSendPreferences(payload, "attachment payload");
-            sendMessageWithAttachments(text, atts, agentPrompt, fileTagPaths, preferences);
+            submitMessage(target, text, atts, agentPrompt, fileTagPaths, preferences);
         } catch (Exception e) {
             LOG.error("[SessionHandler] 解析附件负载失败: " + e.getMessage(), e);
-            handleSendMessage(content);
+            handleSendMessage(content, target);
         }
     }
 
-    /**
-     * Send message with attachments to Claude
-     * [FIX] Now accepts agent prompt and file tags parameters
-     */
-    private void sendMessageWithAttachments(
+    private void submitMessage(
+        SessionSendPreflight.Target target,
         String prompt,
         List<ClaudeSession.Attachment> attachments,
         String agentPrompt,
-        java.util.List<String> fileTagPaths,
+        List<String> fileTagPaths,
         TurnSendPreferences preferences
     ) {
-        // Version check (consistent with handleSendMessage) — runs inside the
-        // async block below; see ensureNodeVersionReady for why it must not
-        // block the JCEF UI thread.
-        final String finalAgentPrompt = agentPrompt;
-        final java.util.List<String> finalFileTagPaths = fileTagPaths;
-        final TurnSendPreferences finalPreferences =
-                preferences.withResolvedClaudeUltracode(context.getSession().isClaudeUltracode());
-
-        runSendTask(() -> {
-            if (!ensureNodeVersionReady()) {
-                return;
-            }
-            String currentWorkingDir = determineWorkingDirectory();
-            String previousCwd = context.getSession().getCwd();
-            if (!currentWorkingDir.equals(previousCwd)) {
-                context.getSession().setCwd(currentWorkingDir);
-                LOG.info("[SessionHandler] Updated working directory: " + currentWorkingDir);
+        ClaudeSession session = target.session();
+        TurnSendPreferences resolved = preferences.withResolvedClaudeUltracode(session != null && session.isClaudeUltracode());
+        sendPreflight.run(target, resolved.clientMessageId(), () -> determineWorkingDirectory(session), cwd -> {
+            if (!cwd.equals(session.getCwd())) {
+                session.setCwd(cwd);
+                LOG.info("[SessionHandler] Updated working directory: " + cwd);
             }
 
-            // Capture project for use in async callbacks
             var project = context.getProject();
             if (project != null) {
                 ClaudeNotifier.setWaiting(project);
             }
-
-            // [FIX] Pass agent prompt and file tags directly to session
-            context.getSession().sendWithPreferences(
-                            prompt, attachments, finalAgentPrompt, finalFileTagPaths, finalPreferences)
-                .thenRun(() -> {
-                    // Claude now triggers success on actual stream_end callback.
-                    // Codex has no stream_end event, keep success trigger at completion.
-                    var session = context.getSession();
-                    if (project != null
-                            && "codex".equals(session.getProvider())
-                            && !session.isManuallyInterrupted()) {
-                        ClaudeNotifier.showSuccess(
-                            project,
-                            ClaudeNotifier.buildTitleFromSession(session),
-                            ClaudeNotifier.buildPreviewFromSession(session, "Task completed"),
-                            context.notificationSource());
-                    }
-                })
-                .exceptionally(ex -> {
-                    LOG.error("Failed to send message with attachments", ex);
-                    if (project != null) {
-                        ClaudeNotifier.showError(project, "Task failed: " + ex.getMessage());
-                    }
-                    ApplicationManager.getApplication().invokeLater(() -> {
-                        callJavaScript("addErrorMessage", escapeJs("发送失败: " + ex.getMessage()));
+            session.sendWithPreferences(prompt, attachments, agentPrompt, fileTagPaths, resolved)
+                    .thenRun(() -> {
+                        // Claude reports success on stream end. Codex uses completion.
+                        if (project != null && session == context.getSession()
+                                && "codex".equals(session.getProvider()) && !session.isManuallyInterrupted()) {
+                            ClaudeNotifier.showSuccess(
+                                    project,
+                                    ClaudeNotifier.buildTitleFromSession(session),
+                                    ClaudeNotifier.buildPreviewFromSession(session, "Task completed"),
+                                    context.notificationSource());
+                        }
+                    })
+                    .exceptionally(ex -> {
+                        LOG.error("Failed to send message", ex);
+                        if (project != null && session == context.getSession()) {
+                            ClaudeNotifier.showError(project, "Task failed: " + ex.getMessage());
+                        }
+                        ApplicationManager.getApplication().invokeLater(() -> {
+                            if (session == context.getSession()) {
+                                callJavaScript("addErrorMessage", escapeJs(ClaudeCodeGuiBundle.message("send.failed", ex.getMessage())));
+                            }
+                        });
+                        return null;
                     });
-                    return null;
-                    });
-        });
-    }
-
-    /**
-     * Run a send off the UI thread, counting it as pending until send() has
-     * begun its turn (send() does that synchronously) or the send gave up.
-     */
-    private void runSendTask(Runnable task) {
-        sendsBeforeTurnStart.incrementAndGet();
-        CompletableFuture.runAsync(() -> {
-            try {
-                task.run();
-            } finally {
-                sendsBeforeTurnStart.decrementAndGet();
-            }
         });
     }
 
@@ -481,14 +377,14 @@ public class SessionHandler extends BaseMessageHandler {
      * than a cached flag. It runs off the JCEF UI thread: the probe reaches the
      * daemon and may wait for its reply.
      */
-    private void handleSteerCapabilitiesRequest() {
+    private void handleSteerCapabilitiesRequest(String requestId) {
         ClaudeSession session = context.getSession();
         if (session == null) {
             return;
         }
         CompletableFuture.runAsync(() -> {
             try {
-                session.requestSteerCapabilities();
+                session.requestSteerCapabilities(requestId);
             } catch (Throwable t) {
                 LOG.warn("[SessionHandler] steer capability probe failed: " + t.getMessage());
             }
@@ -537,7 +433,7 @@ public class SessionHandler extends BaseMessageHandler {
         // and refuse instead of injecting into the new turn.
         String payloadSessionId = stringOrEmpty(payload, "sessionId");
         String runtimeSessionEpoch = stringOrEmpty(payload, "runtimeSessionEpoch");
-        if (runtimeSessionEpoch.isBlank() && session != null) {
+        if (runtimeSessionEpoch.isBlank() && session != null && !"codex".equals(session.getProvider())) {
             runtimeSessionEpoch = session.getRuntimeSessionEpoch();
         }
 
@@ -545,12 +441,12 @@ public class SessionHandler extends BaseMessageHandler {
             // Never log the raw value: the pattern exists to keep log lines inert.
             LOG.warn("[SessionHandler] Rejecting steer with a malformed steerId ("
                     + steerId.length() + " chars)");
-            notifySteerRejected(steerId, sessionId, "invalid_steer_id");
+            notifySteerRejected(steerId, sessionId, "invalid_steer_id", payload);
             return;
         }
         if (text.length() > MAX_STEER_TEXT_CHARS) {
             LOG.warn("[SessionHandler] Rejecting oversized steer (" + text.length() + " chars)");
-            notifySteerRejected(steerId, sessionId, "message_too_large");
+            notifySteerRejected(steerId, sessionId, "message_too_large", payload);
             return;
         }
 
@@ -559,51 +455,103 @@ public class SessionHandler extends BaseMessageHandler {
             attachments = parseSteerAttachments(payload);
         } catch (Exception e) {
             LOG.warn("[SessionHandler] Failed to read steer attachments: " + e.getMessage());
-            notifySteerRejected(steerId, sessionId, "invalid_steer_id");
+            notifySteerRejected(steerId, sessionId, "attachment_failed", payload);
             return;
         }
         if (attachments.size() > MAX_STEER_ATTACHMENTS) {
             LOG.warn("[SessionHandler] Rejecting steer with " + attachments.size() + " attachments");
-            notifySteerRejected(steerId, sessionId, "attachment_limit");
+            notifySteerRejected(steerId, sessionId, "attachment_limit", payload);
             return;
         }
 
         if (session == null || sessionId == null || sessionId.isBlank()) {
             LOG.info("[SessionHandler] Rejecting steer without a bound session");
-            notifySteerRejected(steerId, sessionId, "invalid_session");
+            notifySteerRejected(steerId, sessionId, "invalid_session", payload);
             return;
         }
+
+        // Selected file references travel the same context-injection path as a
+        // normal send: the session resolves them into the steered message text.
+        List<String> fileTagPaths = parseSteerFileTags(payload);
+        // The native turn the webview recorded when the steer was clicked. The
+        // daemon validates these against its active turn so a steer aimed at a
+        // finished turn is refused instead of folding into a newer one.
+        String clickThreadId = stringOrEmpty(payload, "threadId");
+        String clickTurnId = stringOrEmpty(payload, "turnId");
+        // Preserve selections from older clients so Codex can reject the whole
+        // steer when a skill requires a fresh turn.
+        JsonArray skills = parseSteerSkills(payload);
 
         SteerRequest request = new SteerRequest(
                 steerId,
                 text,
                 attachments.isEmpty() ? null : attachments,
-                payloadSessionId.isBlank() ? sessionId : payloadSessionId,
+                fileTagPaths,
+                payloadSessionId.isBlank() && !"codex".equals(session.getProvider()) ? sessionId : payloadSessionId,
                 runtimeSessionEpoch,
+                clickThreadId.isBlank() ? null : clickThreadId,
+                clickTurnId.isBlank() ? null : clickTurnId,
+                skills,
                 session
         );
         final String finalSteerId = steerId;
         final String finalSessionId = request.getSessionId();
-        CompletableFuture.runAsync(() -> {
+        final ClaudeSession finalSession = session;
+        // Serialize dispatch entry per session before any reference resolution,
+        // so two concurrent steers reach the daemon in arrival order (review
+        // round 2, item 6). The lock covers the session.steer call (reference
+        // resolution + dispatch start) and is released before the daemon reply
+        // wait, so a slow steer never blocks the next one from starting.
+        String provider = stringOrEmpty(payload, "provider");
+        enqueueSteer(finalSessionId, () -> {
+            if (context.getSession() != finalSession || (!provider.isBlank() && !provider.equals(finalSession.getProvider()))) {
+                notifySteerRejected(finalSteerId, finalSessionId, "no_active_turn", payload);
+                return;
+            }
+            CompletableFuture<Void> dispatch;
             try {
-                CompletableFuture<Void> dispatch = session.steer(
+                dispatch = finalSession.steer(
                         request.getSteerId(),
                         request.getText(),
                         request.getAttachments(),
+                        request.getFileTagPaths(),
                         request.getSessionId(),
-                        request.getRuntimeSessionEpoch());
-                dispatch.exceptionally(error -> {
-                    // The dispatcher failed before it could settle the steer;
-                    // answer here so the row is not left steering forever.
-                    notifySteerRejected(finalSteerId, finalSessionId, "runtime_closed");
-                    LOG.warn("[SessionHandler] steer dispatch failed: " + error.getMessage());
-                    return null;
-                });
+                        request.getRuntimeSessionEpoch(),
+                        request.getThreadId(),
+                        request.getTurnId(),
+                        request.getSkills());
             } catch (Throwable t) {
-                notifySteerRejected(finalSteerId, finalSessionId, "runtime_closed");
+                notifySteerRejected(finalSteerId, finalSessionId, "runtime_closed", payload);
                 LOG.warn("[SessionHandler] steer dispatch threw: " + t.getMessage());
+                return;
             }
+            dispatch.exceptionally(error -> {
+                // The dispatcher failed before it could settle the steer;
+                // answer here so the row is not left steering forever.
+                notifySteerRejected(finalSteerId, finalSessionId, "runtime_closed", payload);
+                LOG.warn("[SessionHandler] steer dispatch failed: " + error.getMessage());
+                return null;
+            });
         });
+    }
+
+    /** Already queued calls recheck session ownership before starting on the shared pool. */
+    private void enqueueSteer(String sessionId, Runnable dispatch) {
+        CompletableFuture<Void> tail = steerTails.compute(sessionId, (key, previous) -> {
+            CompletableFuture<Void> ready = previous != null ? previous : CompletableFuture.completedFuture(null);
+            return ready.handleAsync((ignored, failure) -> {
+                dispatch.run();
+                return null;
+            });
+        });
+        tail.whenComplete((ignored, failure) -> steerTails.remove(sessionId, tail));
+    }
+
+    private static JsonArray parseSteerSkills(JsonObject payload) {
+        if (!payload.has("skills") || !payload.get("skills").isJsonArray()) {
+            return null;
+        }
+        return payload.getAsJsonArray("skills").deepCopy();
     }
 
     /**
@@ -614,13 +562,16 @@ public class SessionHandler extends BaseMessageHandler {
      */
     private static List<ClaudeSession.Attachment> parseSteerAttachments(JsonObject payload) {
         List<ClaudeSession.Attachment> attachments = new ArrayList<>();
-        if (!payload.has("attachments") || !payload.get("attachments").isJsonArray()) {
+        if (!payload.has("attachments") || payload.get("attachments").isJsonNull()) {
             return attachments;
+        }
+        if (!payload.get("attachments").isJsonArray()) {
+            throw new IllegalArgumentException("Expected an attachment list");
         }
         JsonArray array = payload.getAsJsonArray("attachments");
         for (JsonElement element : array) {
             if (!element.isJsonObject()) {
-                continue;
+                throw new IllegalArgumentException("Invalid attachment entry");
             }
             JsonObject attachment = element.getAsJsonObject();
             String fileName = stringOrDefault(attachment, "fileName",
@@ -630,6 +581,32 @@ public class SessionHandler extends BaseMessageHandler {
             attachments.add(new ClaudeSession.Attachment(fileName, mediaType, data));
         }
         return attachments;
+    }
+
+    /**
+     * Read the optional file-tag references of a steer payload so the session
+     * can inject their content into the steered message, exactly like a normal
+     * Codex send.
+     *
+     * @param payload steer payload
+     * @return selected absolute paths, or null when none were selected
+     */
+    private static List<String> parseSteerFileTags(JsonObject payload) {
+        if (!payload.has("fileTags") || !payload.get("fileTags").isJsonArray()) {
+            return null;
+        }
+        List<String> paths = new ArrayList<>();
+        JsonArray array = payload.getAsJsonArray("fileTags");
+        for (JsonElement element : array) {
+            if (!element.isJsonObject()) {
+                continue;
+            }
+            JsonObject fileTag = element.getAsJsonObject();
+            if (fileTag.has("absolutePath") && !fileTag.get("absolutePath").isJsonNull()) {
+                paths.add(fileTag.get("absolutePath").getAsString());
+            }
+        }
+        return paths.isEmpty() ? null : paths;
     }
 
     /**
@@ -663,7 +640,7 @@ public class SessionHandler extends BaseMessageHandler {
      * @param reason  reject reason translated by the webview
      */
     private void notifySteerRejected(String steerId, String reason) {
-        notifySteerRejected(steerId, contextSessionId(), reason);
+        notifySteerRejected(steerId, contextSessionId(), reason, null);
     }
 
     private String contextSessionId() {
@@ -678,12 +655,20 @@ public class SessionHandler extends BaseMessageHandler {
      * @param sessionId session the request was captured under, may be null
      * @param reason    reject reason translated by the webview
      */
-    private void notifySteerRejected(String steerId, String sessionId, String reason) {
+    private void notifySteerRejected(String steerId, String sessionId, String reason, JsonObject payload) {
         JsonObject receipt = new JsonObject();
         receipt.addProperty("steerId", steerId != null ? steerId : "");
         receipt.addProperty("sessionId", sessionId != null ? sessionId : "");
         receipt.addProperty("status", "rejected");
         receipt.addProperty("reason", reason);
+        if (payload != null) {
+            for (String field : List.of("threadId", "turnId", "runtimeSessionEpoch")) {
+                if (payload.has(field)) {
+                    receipt.addProperty(field, stringOrEmpty(payload, field));
+                }
+            }
+        }
+
         // Route the receipt through the bound session instead of writing to the
         // webview directly: the session owns the callback chain and can drop a
         // receipt for a session that is no longer bound.
@@ -731,20 +716,6 @@ public class SessionHandler extends BaseMessageHandler {
     }
 
     /**
-     * Re-send the real loading state. The webview asks when a send it
-     * dispatched has not started streaming within its immunity window: the
-     * loading reset it swallowed meanwhile may have been that turn's only one.
-     */
-    private void handleSyncLoadingState() {
-        ClaudeSession session = context.getSession();
-        if (session == null) {
-            return;
-        }
-        boolean loading = session.isLoading() || sendsBeforeTurnStart.get() > 0;
-        callJavaScript("showLoading", String.valueOf(loading));
-    }
-
-    /**
      * Interrupt the current session.
      */
     private void handleInterruptSession() {
@@ -753,6 +724,7 @@ public class SessionHandler extends BaseMessageHandler {
         Object turnOwner;
         CompletableFuture<Void> interrupted;
         synchronized (state.getMessageStateLock()) {
+            sendPreflight.cancelPending();
             turnOwner = state.getTurnOwner();
             interrupted = session.interrupt();
         }
@@ -760,7 +732,7 @@ public class SessionHandler extends BaseMessageHandler {
             synchronized (state.getMessageStateLock()) {
                 // Native activity can release queued input before the Stop reply
                 // reaches the EDT. Only the interrupted turn may consume this cleanup.
-                if (this.context.getSession() != session || !state.isCurrentTurn(turnOwner) || this.sendsBeforeTurnStart.get() > 0) {
+                if (this.context.getSession() != session || !state.isCurrentTurn(turnOwner) || sendPreflight.hasPendingSend()) {
                     return;
                 }
                 // The Gemini bridge has already answered agy's pending approval as cancelled.
@@ -785,8 +757,7 @@ public class SessionHandler extends BaseMessageHandler {
     /**
      * Determine the appropriate working directory.
      */
-    private String determineWorkingDirectory() {
-        ClaudeSession session = this.context.getSession();
+    private String determineWorkingDirectory(ClaudeSession session) {
         if (session != null && "codex".equals(session.getProvider())
                 && session.getSessionId() != null && session.getCwd() != null && !session.getCwd().isBlank()) {
             return session.getCwd();

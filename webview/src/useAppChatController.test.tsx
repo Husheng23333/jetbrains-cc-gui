@@ -1,79 +1,16 @@
-import { act, cleanup, renderHook } from '@testing-library/react';
-import type { ReactNode } from 'react';
-import type { TFunction } from 'i18next';
-import { useAppChatController } from './useAppChatController';
-import { useModelProviderState } from './hooks/useModelProviderState';
-import { useSubmitHandler } from './components/ChatInputBox/hooks/useSubmitHandler';
-import { UIStateProvider, useUIState } from './contexts/UIStateContext';
-import { SessionProvider, useSession } from './contexts/SessionContext';
-import { MessagesProvider, useMessages } from './contexts/MessagesContext';
-import { TaskEventProvider } from './contexts/SubagentContext';
-import { DialogProvider } from './contexts/DialogContext';
-import { updateCodexReasoningCapabilities } from './utils/codexReasoningCapabilities';
-import { setSessionClaudeModelMappingPending } from './utils/claudeModelMapping';
+import { act, renderHook } from '@testing-library/react';
 import {
-  finishSessionTransition, getDraftIdentity, getSessionTransitionPending, getSessionTransitionToken, getTranscriptIdentity,
+  Providers, lastRequest, renderSessionController, sentTurns, t, useController,
+} from './useAppChatController.fixture';
+import { STEER_TTL_MS } from './hooks/windowCallbacks/registerCallbacks/steerCallbacks';
+import { useSubmitHandler } from './components/ChatInputBox/hooks/useSubmitHandler';
+import { useUIState } from './contexts/UIStateContext';
+import { useSession } from './contexts/SessionContext';
+import { updateCodexReasoningCapabilities } from './utils/codexReasoningCapabilities';
+import {
+  getDraftIdentity, getSessionTransitionPending, getSessionTransitionToken, getTranscriptIdentity,
 } from './utils/sessionTransitionState';
-import { clearPendingStreamStart } from './utils/streamLifecycle';
-import { bindSideQuestionSession, getSideQuestionState, resetSideQuestionState } from './utils/sideQuestionStore';
-
-// Persistence timing is covered by useMessageQueue.recovery.test.ts; these tests isolate session transitions.
-vi.mock('./hooks/useQueueRecovery', () => ({ useQueueRecovery: () => ({ enabled: false, ready: false, status: 'unbound', generation: 0, candidates: [], request: vi.fn(), retry: vi.fn() }) }));
-const t = ((key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key) as TFunction;
-vi.mock('react-i18next', async importOriginal => ({
-  ...await importOriginal<typeof import('react-i18next')>(),
-  useTranslation: () => ({ t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key }),
-}));
-
-function Providers({ children }: { children: ReactNode }) {
-  return <UIStateProvider><SessionProvider><MessagesProvider><TaskEventProvider><DialogProvider>
-    {children}
-  </DialogProvider></TaskEventProvider></MessagesProvider></SessionProvider></UIStateProvider>;
-}
-
-function useController(provider: 'claude' | 'codex' = 'codex') {
-  const model = useModelProviderState({ addToast: vi.fn(), t });
-  return useAppChatController({
-    model: { ...model, currentProvider: provider, selectedModel: provider === 'codex' ? 'native-model' : 'claude-opus-5',
-      reasoningEffort: provider === 'codex' ? 'ultra' : 'high',
-      currentSdkInstalled: true, sdkStatusLoading: false },
-    applyHistoryModel: vi.fn(), setPermissionDialogTimeoutSeconds: vi.fn(),
-  });
-}
-
-beforeEach(() => {
-  vi.useFakeTimers();
-  act(() => setSessionClaudeModelMappingPending(false));
-  localStorage.clear();
-  finishSessionTransition();
-  clearPendingStreamStart();
-  window.__sessionTransitioning = false;
-  window.__sessionTransitionToken = undefined;
-  window.__minAcceptedUpdateSequence = 0;
-  window.__deferredTransitionUpdateMessages = null;
-  window.sendToJava = vi.fn();
-  resetSideQuestionState();
-  updateCodexReasoningCapabilities([{ id: 'native-model', supportedReasoningEfforts: ['high', 'ultra'] }]);
-});
-
-function lastRequest(event: string): Record<string, string> {
-  const call = vi.mocked(window.sendToJava!).mock.calls.filter(([line]) => line.startsWith(`${event}:`)).at(-1);
-  expect(call).toBeDefined();
-  return JSON.parse(call![0].slice(event.length + 1));
-}
-
-function sentTurns(): string[] {
-  return vi.mocked(window.sendToJava!).mock.calls.map(([line]) => line).filter(line => line.startsWith('send_message'));
-}
-
-function renderSessionController(provider: 'claude' | 'codex' = 'claude') {
-  const hook = renderHook(() => ({ controller: useController(provider), session: useSession(), messages: useMessages(), ui: useUIState() }), { wrapper: Providers });
-  act(() => {
-    window.setSessionId?.('old-session');
-    hook.result.current.messages.setMessages([{ type: 'user', content: 'old conversation' }]);
-  });
-  return hook;
-}
+import { bindSideQuestionSession, getSideQuestionState } from './utils/sideQuestionStore';
 
 function permutations<T>(events: readonly T[]): T[][] {
   if (events.length === 0) return [[]];
@@ -82,7 +19,7 @@ function permutations<T>(events: readonly T[]): T[][] {
 }
 
 describe('session lifecycle through the registered bridge callbacks', () => {
-  const attachment = { id: 'queued-file', fileName: 'notes.txt', mediaType: 'text/plain', data: 'aGk=' };
+  const attachment = { id: 'queued-file', fileName: 'notes.png', mediaType: 'image/png', data: 'aGk=' };
 
   it('keeps a send in the same task as tab recovery from echoing stale permissions', () => {
     window.__CCGUI_PAGE_CONTEXT_READY__ = true;
@@ -197,7 +134,7 @@ describe('session lifecycle through the registered bridge callbacks', () => {
     act(() => { runtime('operationDone'); });
     expect(sentTurns()).toHaveLength(1);
     expect(lastRequest('send_message_with_attachments')).toMatchObject({
-      text: 'send now', attachments: [{ fileName: 'notes.txt' }],
+      text: 'send now', attachments: [{ fileName: 'notes.png' }],
     });
     expect(result.current.controller.messageQueue).toEqual([first, last]);
     act(() => result.current.controller.handleSendQueuedMessage!(selected.id));
@@ -303,7 +240,7 @@ describe('session lifecycle through the registered bridge callbacks', () => {
     expect(result.current.messages.messages[0].content).toBe('old conversation');
     expect(result.current.controller.messageQueue).toHaveLength(0);
     expect(sentTurns()).toHaveLength(1);
-    expect(JSON.parse(sentTurns()[0].split(/:(.*)/s)[1])).toMatchObject({ text: 'queued after this turn', attachments: [{ fileName: 'notes.txt' }] });
+    expect(JSON.parse(sentTurns()[0].split(/:(.*)/s)[1])).toMatchObject({ text: 'queued after this turn', attachments: [{ fileName: 'notes.png' }] });
     expect(result.current.ui.toasts.some(toast => toast.message === 'Cleanup failed')).toBe(true);
   });
 
@@ -322,6 +259,12 @@ describe('session lifecycle through the registered bridge callbacks', () => {
     expect(getSessionTransitionPending()).toBe(false);
     expect(sentTurns()).toHaveLength(1);
     expect(JSON.parse(sentTurns()[0].split(/:(.*)/s)[1])).toMatchObject({ text: 'typed after clicking new' });
+  });
+
+  it.each(['codex', 'claude'] as const)('keeps the %s submission identity while waiting for stream start', provider => {
+    const { result } = renderSessionController(provider);
+    act(() => result.current.controller.handleSubmit('awaiting stream start'));
+    expect(window.__pendingStreamClientMessageId).toBe(lastRequest('send_message').clientMessageId);
   });
 
   it.each(['accept', 'refuse'] as const)('keeps pending stream ownership until cleanup decides to %s the switch', outcome => {
@@ -355,7 +298,7 @@ describe('session lifecycle through the registered bridge callbacks', () => {
     act(() => vi.advanceTimersByTime(15_001));
     act(() => result.current.controller.loadHistorySession('second', 'claude'));
     const second = lastRequest('load_session').transitionToken;
-    act(() => result.current.controller.handleSubmit('same prompt', [{ ...attachment, fileName: 'second.txt' }]));
+    act(() => result.current.controller.handleSubmit('same prompt', [{ ...attachment, fileName: 'second.png' }]));
     act(() => {
       window.clearMessages!(undefined, first);
       window.historyLoadComplete!(0, first);
@@ -367,7 +310,7 @@ describe('session lifecycle through the registered bridge callbacks', () => {
     });
     expect(result.current.session.currentSessionId).toBe('second');
     expect(sentTurns()).toHaveLength(1);
-    expect(lastRequest('send_message_with_attachments')).toMatchObject({ attachments: [{ fileName: 'second.txt' }] });
+    expect(lastRequest('send_message_with_attachments')).toMatchObject({ attachments: [{ fileName: 'second.png' }] });
     expect(result.current.controller.messageQueue).toEqual([]);
   });
 
@@ -621,7 +564,7 @@ describe('session lifecycle through the registered bridge callbacks', () => {
     expect(result.current.controller.codexTurnActive).toBe(false);
     expect(result.current.controller.messageQueue).toHaveLength(0);
     expect(sentTurns()).toHaveLength(1);
-    expect(JSON.parse(sentTurns()[0].split(/:(.*)/s)[1])).toMatchObject({ text: 'send after the native turn', attachments: [{ fileName: 'notes.txt' }] });
+    expect(JSON.parse(sentTurns()[0].split(/:(.*)/s)[1])).toMatchObject({ text: 'send after the native turn', attachments: [{ fileName: 'notes.png' }] });
   });
 
   it('accepts an IDE-initiated Codex restore before provider state reaches the WebView', () => {
@@ -698,12 +641,6 @@ describe('session lifecycle through the registered bridge callbacks', () => {
   });
 });
 
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-  localStorage.clear();
-});
-
 it('keeps each refused send paused when another refused message is removed', () => {
   const { result } = renderHook(() => useController(), { wrapper: Providers });
   window.sendToJava = vi.fn(line => { if (line.startsWith('send_message:')) throw new Error('handoff refused'); });
@@ -733,7 +670,7 @@ it('never auto-sends a refused message after a newer send overtook it', () => {
 });
 
 function renderDeferredSubmission() {
-  const attachment = { id: 'draft-file', fileName: 'context.txt', mediaType: 'text/plain', data: 'aGk=' };
+  const attachment = { id: 'draft-file', fileName: 'context.png', mediaType: 'image/png', data: 'aGk=' };
   const clearInput = vi.fn();
   const close = vi.fn();
   const { result } = renderHook(() => {
@@ -769,7 +706,7 @@ describe('the gap between clearing the input and handing off the send', () => {
       act(() => result.current.submit());
       act(() => vi.advanceTimersByTime(10));
       expect(lastRequest('send_message_with_attachments')).toMatchObject({
-        text: 'preserve deferred draft', attachments: [{ fileName: 'context.txt' }], permissionMode: 'default',
+        text: 'preserve deferred draft', attachments: [{ fileName: 'context.png' }], permissionMode: 'default',
       });
     } finally {
       delete window.__CCGUI_RECOVERY_RELOAD__;
@@ -803,7 +740,7 @@ describe('the gap between clearing the input and handing off the send', () => {
       act(() => window.applyBackendTabState?.(JSON.stringify({ provider: 'codex', permissionMode: mode })));
       expect(sentTurns()).toHaveLength(1);
       expect(lastRequest('send_message_with_attachments')).toMatchObject({
-        permissionMode: mode, attachments: [{ fileName: 'context.txt' }],
+        permissionMode: mode, attachments: [{ fileName: 'context.png' }],
         codexSettings: { collaborationMode: mode === 'plan' ? 'plan' : 'default', approvalPreset: preset, sandboxSelection: expected },
       });
     } finally {
@@ -843,7 +780,7 @@ describe('the gap between clearing the input and handing off the send', () => {
     act(() => vi.advanceTimersByTime(10));
     expect(sentTurns()).toHaveLength(1);
     expect(lastRequest('send_message_with_attachments')).toMatchObject({
-      text: 'preserve deferred draft', attachments: [{ fileName: 'context.txt' }],
+      text: 'preserve deferred draft', attachments: [{ fileName: 'context.png' }],
     });
   });
 
@@ -891,7 +828,7 @@ it.each(['catalog invalidation', 'bridge refusal'])('queues a cleared submission
   expect(sent).toBeDefined();
   expect(JSON.parse(sent![0].slice('send_message_with_attachments:'.length))).toMatchObject({
     text: 'preserve deferred draft', reasoningEffort: 'ultra',
-    attachments: [{ fileName: 'context.txt', mediaType: 'text/plain', data: 'aGk=' }],
+    attachments: [{ fileName: 'context.png', mediaType: 'image/png', data: 'aGk=' }],
   });
 });
 
@@ -1205,6 +1142,63 @@ describe('Claude queue steering through the registered bridge callbacks', () => 
     act(() => window.onSteerCapabilities!(JSON.stringify({ sessionId: 'old-session', steer: false })));
     act(() => window.onSteerCapabilities!(JSON.stringify({ sessionId: 'other', steer: true })));
     expect(result.current.controller.canSteer).toBe(false);
+    finish();
+  });
+
+  function lastProbe() {
+    return vi.mocked(window.sendToJava!).mock.calls.map(([line]) => line)
+      .filter(line => line.startsWith('steerCapabilitiesRequest:')).at(-1)?.split(':')[1];
+  }
+
+  it.each(['before', 'after'])('ignores a stale Codex probe arriving %s the current one', order => {
+    const { result } = renderSessionController('codex');
+    const answer = (requestId: string | undefined, turnId: string) => act(() => window.onSteerCapabilities!(JSON.stringify({
+      sessionId: 'old-session', steer: true, threadId: 'old-session', turnId, requestId, runtimeSessionEpoch: 'epoch',
+    })));
+    start();
+    const old = lastProbe();
+    act(() => window.onStreamStart?.());
+    const fresh = lastProbe();
+    expect(fresh).toBeTruthy();
+    expect(fresh).not.toBe(old);
+    act(() => result.current.controller.handleSubmit('Use B'));
+    const id = result.current.controller.messageQueue[0].id;
+    if (order === 'before') answer(old, 'turn-1');
+    expect(result.current.controller.canSteer).toBe(false);
+    expect(result.current.controller.handleSteerFromQueue(id)).toBe('blocked');
+    answer(fresh, 'turn-2');
+    if (order === 'after') answer(old, 'turn-1');
+    act(() => { expect(result.current.controller.handleSteerFromQueue(id)).toBe('started'); });
+    const sent = lastRequest('steer_message');
+    expect(sent).toMatchObject({ text: 'Use B', threadId: 'old-session', turnId: 'turn-2', runtimeSessionEpoch: 'epoch' });
+    act(() => window.onSteerReceipt!(JSON.stringify({ ...sent, turnId: 'turn-1', status: 'folded' })));
+    expect(result.current.controller.messageQueue[0].status).toBe('steering');
+    act(() => window.onSteerReceipt!(JSON.stringify({ ...sent, status: 'folded' })));
+    expect(result.current.controller.messageQueue).toHaveLength(0);
+    finish();
+  });
+
+  it('drops a Codex probe after a reset and refuses incomplete targets', () => {
+    const { result } = renderSessionController('codex');
+    start();
+    const requestId = lastProbe();
+    act(() => window.__resetTransientUiState?.());
+    start();
+    act(() => window.onSteerCapabilities!(JSON.stringify({ requestId, sessionId: 'old-session', steer: true,
+      threadId: 'old-session', turnId: 'turn-1', runtimeSessionEpoch: 'old' })));
+    act(() => window.onSteerCapabilities!(JSON.stringify({ requestId: lastProbe(), sessionId: 'old-session', steer: true })));
+    expect(result.current.controller.canSteer).toBe(false);
+    finish();
+  });
+
+  it('keeps Codex steer disabled when the probe reports no live turn', () => {
+    const { result } = renderSessionController('codex');
+    act(() => { window.showLoading?.('true'); window.onStreamStart?.(); });
+    act(() => window.onSteerCapabilities!(JSON.stringify({ sessionId: 'old-session', steer: false })));
+    expect(result.current.controller.canSteer).toBe(false);
+    act(() => result.current.controller.handleSubmit('Use B'));
+    const id = result.current.controller.messageQueue[0].id;
+    act(() => { expect(result.current.controller.handleSteerFromQueue(id)).toBe('blocked'); });
     finish();
   });
 
@@ -1598,6 +1592,61 @@ describe('Claude queue steering through the registered bridge callbacks', () => 
       steerUnconfirmed: false, raw: { steered: false },
     });
     expect(sentTurns()).toHaveLength(0);
+  });
+
+  function startCodex() {
+    start();
+    act(() => window.onSteerCapabilities!(JSON.stringify({
+      requestId: lastProbe(), sessionId: 'old-session', threadId: 'old-session',
+      turnId: 'turn', runtimeSessionEpoch: 'epoch', steer: true,
+    })));
+  }
+
+  it('keeps a Codex row as sent but unconfirmed after the TTL backstop', () => {
+    // The rows the user steered under Codex follow Codex's retention rule:
+    // the CLI never confirmed an insertion, so the row stays visible as sent
+    // but unconfirmed instead of vanishing.
+    const { result } = renderSessionController('codex');
+    startCodex();
+    act(() => result.current.controller.handleSubmit('Use B'));
+    const id = result.current.controller.messageQueue[0].id;
+    act(() => { expect(result.current.controller.handleSteerFromQueue(id)).toBe('started'); });
+
+    act(() => vi.advanceTimersByTime(STEER_TTL_MS));
+
+    expect(result.current.controller.messageQueue.find(item => item.id === id)).toMatchObject({
+      status: 'steered-unconfirmed',
+    });
+  });
+
+  it('keeps a Codex row as sent but unconfirmed when the turn ends without a receipt', () => {
+    const { result } = renderSessionController('codex');
+    startCodex();
+    act(() => result.current.controller.handleSubmit('Use B'));
+    const id = result.current.controller.messageQueue[0].id;
+    act(() => { expect(result.current.controller.handleSteerFromQueue(id)).toBe('started'); });
+
+    act(() => { window.onStreamEnd?.(); window.showLoading?.('false'); });
+
+    expect(result.current.controller.messageQueue.find(item => item.id === id)).toMatchObject({
+      status: 'steered-unconfirmed',
+    });
+  });
+
+  it('names an undelivered Codex steer failure on its queue row', () => {
+    const { result } = renderSessionController('codex');
+    startCodex();
+    act(() => result.current.controller.handleSubmit('Use B'));
+    const id = result.current.controller.messageQueue[0].id;
+    act(() => { expect(result.current.controller.handleSteerFromQueue(id)).toBe('started'); });
+    act(() => window.onSteerReceipt!(JSON.stringify({
+      ...lastRequest('steer_message'), status: 'undelivered', reason: 'turn_failed',
+    })));
+
+    // The row stays visible and names why it was not inserted.
+    expect(result.current.controller.messageQueue.find(item => item.id === id)).toMatchObject({
+      status: 'steered-failed', steerReason: 'turn_failed',
+    });
   });
 });
 

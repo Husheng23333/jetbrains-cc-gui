@@ -246,6 +246,32 @@ test('claude.getCapabilities and claude.steer bypass return clean done lines wit
   }
 });
 
+test('codex.getCapabilities and codex.steer bypass return clean done lines with no runtime', { timeout: 10_000 }, async () => {
+  const d = spawnSteerTestDaemon();
+  try {
+    await d.waitFor(m => m.type === 'daemon' && m.event === 'ready');
+    d.write(
+      { id: 'codex-caps', method: 'codex.getCapabilities', params: {} },
+      { id: 'codex-steer', method: 'codex.steer', params: { steerId: 'attempt-1', message: 'Use B', channelId: 'no-runtime' } },
+    );
+    const caps = await d.waitFor(m => m.id === 'codex-caps' && m.done);
+    const steer = await d.waitFor(m => m.id === 'codex-steer' && m.done);
+
+    assert.equal(caps.success, true);
+    assert.equal(caps.result.steer, false, 'no runtime -> steer:false');
+    assert.equal(caps.line, undefined, 'capability done must not pollute stdout with a line tag');
+
+    assert.equal(steer.success, false);
+    assert.equal(steer.result.accepted, false);
+    assert.equal(steer.result.steerId, 'attempt-1');
+    assert.ok(steer.result.reason, 'a rejected steer carries a machine-readable reason');
+    assert.equal(steer.line, undefined, 'steer done must not pollute stdout with a line tag');
+    assert.equal(steer.type, undefined, 'done line is not a daemon event');
+  } finally {
+    await d.cleanup();
+  }
+});
+
 test('claude.getCapabilities does not hijack the active request id', { timeout: 10_000 }, async () => {
   const d = spawnSteerTestDaemon();
   try {
@@ -318,3 +344,45 @@ function messagesHavePollution(messages) {
     return inner && (inner.id === 'caps' || inner.id === 'caps-owner' || inner.id === 'caps-other' || inner.id === 'steer');
   });
 }
+
+test('permission and stale interaction replies bypass a running send without releasing its queue', { timeout: 15_000 }, async () => {
+  const d = spawnSteerTestDaemon();
+  const owner = { sessionId: 'live', runtimeSessionEpoch: 'epoch-1' };
+  const stale = { channelId: 'missing', rpcId: 'stale' };
+  const done = id => d.waitFor(message => message.id === id && message.done);
+  try {
+    await d.waitFor(message => message.event === 'ready');
+    d.write({ id: 'active', method: 'claude.send', params: {
+      ...owner, cwd: process.cwd(), message: 'keep working', permissionMode: 'default',
+    } });
+    await d.waitFor(message => message.id === 'active' && message.line?.includes('[TEST_INPUT_RECEIVED]'));
+
+    d.write(
+      { id: 'later', method: 'claude.resetRuntime' },
+      { id: 'mode', method: 'claude.setPermissionMode', params: { ...owner, permissionMode: 'plan' } },
+      { id: 'reply', method: 'codex.respondInteraction', params: stale },
+      { id: 'reject', method: 'codex.respondInteractionError', params: stale },
+      { id: 'ping', method: 'heartbeat' },
+      { id: 'state', method: 'status' },
+    );
+    assert.deepEqual(await done('mode'), { id: 'mode', done: true, success: true });
+    for (const id of ['reply', 'reject']) {
+      const response = await done(id);
+      assert.equal(response.success, false);
+      assert.equal(response.code, 'INTERACTION_NOT_PENDING');
+    }
+    await d.waitFor(message => message.id === 'ping' && message.type === 'heartbeat');
+    await d.waitFor(message => message.id === 'state' && message.type === 'status');
+    assert.equal(d.messages.some(message => message.id === 'active' && message.done), false);
+    assert.equal(d.messages.some(message => message.id === 'later'), false);
+
+    d.write({ id: 'stop', method: 'claude.abortTurn', params: owner });
+    assert.equal((await done('active')).aborted, true);
+    assert.equal((await done('stop')).result.stopped, true);
+    assert.equal((await done('later')).success, true);
+    assert.deepEqual(d.messages.filter(message => message.done).map(message => message.id).sort(),
+      ['active', 'later', 'mode', 'reject', 'reply', 'stop']);
+  } finally {
+    await d.cleanup();
+  }
+});

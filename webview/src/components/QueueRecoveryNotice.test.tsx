@@ -1,3 +1,4 @@
+import { useLayoutEffect } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { TFunction } from 'i18next';
 import { QueueRecoveryNotice } from './QueueRecoveryNotice';
@@ -81,7 +82,7 @@ it('keeps retry available after rebinding when the host consumed the last candid
   expect(retry).toHaveBeenCalledOnce();
 });
 
-it('offers retry for a lost restore reply while the visible queue is still empty', async () => {
+it.each(['layout', 'normal'])('offers retry for a lost restore reply while the visible queue is still empty (%s)', async timing => {
   let stored: QueuedMessage[] = [];
   let candidates = [{ owner: 'closed', revision: 1, items: [item] }];
   request.mockImplementation(async value => {
@@ -98,16 +99,26 @@ it('offers retry for a lost restore reply while the visible queue is still empty
     const queue = useMessageQueue({ isLoading: true, onExecute: () => 'started', recoveryScope: {
       provider: 'codex', sessionId: 'history-thread', transitioning: false,
     } });
+    // Reproduce a click as soon as the button appears, before the binding effect runs.
+    useLayoutEffect(() => {
+      if (timing === 'layout' && queue.recovery.candidates.length) {
+        screen.getByRole('button', { name: 'chat.queueRecovery.restore' }).click();
+      }
+    }, [queue.recovery.candidates]);
     return <><QueueRecoveryNotice recovery={queue.recovery} queue={queue.queue} />
       <output aria-label="queued task count">{queue.queue.length}</output></>;
   }
   render(<Chat />);
-  fireEvent.click(await screen.findByRole('button', { name: 'chat.queueRecovery.restore' }));
+  if (timing === 'normal') {
+    fireEvent.click(await screen.findByRole('button', { name: 'chat.queueRecovery.restore' }));
+  }
   const retry = await screen.findByRole('button', { name: 'chat.queueRecovery.retry' });
   expect(screen.getByLabelText('queued task count').textContent).toBe('0');
+  expect(request.mock.calls.map(([value]) => value.action)).toEqual(['bind', 'restore']);
   fireEvent.click(retry);
   await waitFor(() => expect(screen.getByLabelText('queued task count').textContent).toBe('1'));
-  expect(request.mock.calls.some(([value]) => value.action === 'list')).toBe(true);
+  await waitFor(() => expect(request.mock.calls.map(([value]) => value.action)).toEqual(['bind', 'restore', 'list', 'write']));
+  expect(stored.map(row => row.id)).toEqual([item.id]);
   expect((screen.getByRole('button', { name: 'chat.queueRecovery.resume' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
@@ -150,6 +161,30 @@ it('separates uncertain deliveries in the live queue from unavailable attachment
   expect(screen.getByText('chat.queueRecovery.uncertain')).toBeTruthy();
   expect(screen.getByText('chat.queueRecovery.damaged')).toBeTruthy();
   expect(screen.getAllByRole('button', { name: 'chat.queueRecovery.requeue' })).toHaveLength(1);
+});
+
+it("names a saved steer row's outcome on the review entry and offers both controls", () => {
+  // Opinion 5: after a cold restart the review list is the only surface for
+  // orphan steer rows. Each row must state its own steer outcome (not the
+  // generic uncertainty copy) and offer BOTH discard and the explicit retry.
+  const restore = vi.fn();
+  const discard = vi.fn();
+  const saved: QueuedMessage[] = [
+    { ...item, id: 'orphan', status: 'steering', dispatching: true },
+    { ...item, id: 'once', status: 'steered-unconfirmed', dispatching: true },
+  ];
+  render(<QueueRecoveryNotice queue={[]} recovery={recovery({ restore, discard,
+    candidates: [{ owner: 'closed', revision: 1, items: saved }] })} />);
+  expect(screen.getByText('chat.queue.steering')).toBeTruthy();
+  expect(screen.getByText('chat.queue.steeredUnconfirmed')).toBeTruthy();
+  expect(screen.queryByText('chat.queueRecovery.uncertain')).toBeNull();
+  expect(screen.getAllByRole('button', { name: 'chat.queueRecovery.requeue' })).toHaveLength(2);
+  expect(screen.getAllByRole('button', { name: 'chat.queueRecovery.remove' })).toHaveLength(2);
+  // Both controls route by owner+id so one row's decision never touches the other.
+  const orphanRow = screen.getByText('chat.queue.steering').closest('.queue-recovery-review')! as HTMLElement;
+  fireEvent.click(within(orphanRow).getByRole('button', { name: 'chat.queueRecovery.requeue' }));
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'chat.queueRecovery.requeue' }));
+  expect(restore).toHaveBeenCalledExactlyOnceWith('closed', 'orphan');
 });
 
 it('keeps recovery and continue actions disabled while a restore is being committed', () => {

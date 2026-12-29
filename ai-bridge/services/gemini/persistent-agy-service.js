@@ -1,5 +1,6 @@
 /** Manages the ACP process and routes gemini.send through it or the existing print path. */
 
+import { AsyncResource } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
@@ -24,6 +25,7 @@ import {
   readStoredToolResultsSince,
   readTurnCompactionCheckpoint,
   readTurnStoredSnapshot,
+  rejectInvalidGeminiResume,
   resolveIdleReapMinutes,
   sendMessage as sendPrintMessage,
   thinkingEnabled,
@@ -528,6 +530,9 @@ export async function sendMessagePersistent(
     return { outcome: 'error', error: text };
   }
 
+  const rejection = rejectInvalidGeminiResume(params.sessionId);
+  if (rejection) return rejection;
+
   let runtime = null;
   let streamStarted = false;
   let turnHandler = null;
@@ -693,7 +698,8 @@ export async function sendMessagePersistent(
       },
     });
     originalOnNotification = runtime.client.onNotification;
-    runtime.client.onNotification = (method, notifParams) => {
+    // The ACP reader can predate this turn. Bind the live handler to its sender.
+    runtime.client.onNotification = AsyncResource.bind((method, notifParams) => {
       if (signal?.aborted) return;
       if (notifParams?.sessionId && notifParams.sessionId !== sessionId) return;
       turnHandler.handleNotification(method, notifParams);
@@ -704,7 +710,7 @@ export async function sendMessagePersistent(
           // ignore
         }
       }
-    };
+    });
 
     const promptText = reformatFileLineReferences(message);
     const promptBlocks = buildAgyPromptBlocks(promptText, params.attachments || []);
@@ -830,7 +836,8 @@ export async function sendMessagePersistent(
  */
 export async function setPermissionModePersistent(params = {}) {
   const targetMode = normalizePermissionMode(params?.permissionMode);
-  const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
+  const sessionId = normalizeConversationId(params?.sessionId);
+  if (params?.sessionId && !sessionId) return 'not-applied';
   const epoch = String(params?.runtimeSessionEpoch || params?.epoch || '').trim();
 
   if (!sessionId && !epoch) return 'not-applied';

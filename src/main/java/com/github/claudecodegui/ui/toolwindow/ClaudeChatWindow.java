@@ -57,6 +57,7 @@ import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
+import com.intellij.openapi.util.SystemInfo;
 import com.intellij.openapi.wm.ToolWindowManager;
 import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.ui.content.Content;
@@ -75,6 +76,7 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -146,6 +148,7 @@ public class ClaudeChatWindow {
     private final Map<SurfaceFrameFence.Attempt, SurfaceFrameFence.Attempt>
             surfaceDamageReplacementSources = new ConcurrentHashMap<>();
     private volatile int activePageGeneration;
+    private OsrResizeNotifier osrResizeNotifier;
     private final HierarchyListener surfaceRefreshHierarchyListener = this::handleSurfaceRefreshHierarchyChange;
     private final ComponentAdapter surfaceRefreshComponentListener = new ComponentAdapter() {
         @Override
@@ -155,6 +158,9 @@ public class ClaudeChatWindow {
 
         @Override
         public void componentResized(ComponentEvent event) {
+            if (osrResizeNotifier != null) {
+                osrResizeNotifier.resized(event.getComponent());
+            }
             resumePendingSurfaceWork("component_resized");
         }
     };
@@ -184,6 +190,7 @@ public class ClaudeChatWindow {
 
     // Daemon event listener for AI title forwarding. Held so it can be removed on dispose.
     private DaemonBridge.DaemonEventListener titleEventListener;
+    private DaemonBridge.DaemonEventListener codexSteerEventListener;
     private volatile int fetchedSlashCommandsCount = 0;
 
     // Theme-change callback handle for updating Swing component backgrounds (mainPanel, browser).
@@ -402,7 +409,7 @@ public class ClaudeChatWindow {
                 () -> webviewInitializer.reloadWebview("watchdog_reload"),
                 () -> webviewInitializer.recreateWebview("watchdog_recreate"),
                 () -> disposed,
-                () -> streamCoalescer.isStreamActive(),
+                this::needsExtendedWebviewTimeout,
                 () -> frontendReady,
                 () -> webviewInitializer != null && webviewInitializer.canRecoverWebview()
         );
@@ -413,6 +420,10 @@ public class ClaudeChatWindow {
         // Bind to the installed session, never to temporary lifecycle/default sessions.
         this.claudeSDKBridge.setSessionSupplierResolver(() -> this.session.getState().getRuntimeSupplierId("claude"));
         this.codexSDKBridge.setSessionSupplierResolver(() -> this.session.getState().getRuntimeSupplierId("codex"));
+        this.codexSDKBridge.setSteerSessionIdResolver(() -> this.session != null ? this.session.getSessionId() : null);
+        this.codexSDKBridge.setSteerChannelIdResolver(() -> this.session != null ? this.session.getChannelId() : null);
+        this.codexSDKBridge.setSteerEpochResolver(() -> this.session != null
+                ? this.session.getState().getRuntimeSessionEpoch() : null);
 
         this.chatWindowDelegate = new ChatWindowDelegate(createDelegateHost());
         chatWindowDelegate.bindExecutionState();
@@ -676,6 +687,23 @@ public class ClaudeChatWindow {
 
     boolean canReloadChatPage() {
         return !disposed && browser != null && webviewInitializer != null && webviewInitializer.canRecoverWebview();
+    }
+
+    private boolean needsExtendedWebviewTimeout() {
+        // A native turn can be busy before its first delta and after the final stream event.
+        ClaudeSession current = session;
+        return streamCoalescer.isStreamActive()
+                || (SystemInfo.isWindows && current != null && (hasTurnInFlight(current) || current.isLoading()));
+    }
+
+    boolean canRecoverChatInCompatibilityMode() {
+        return canReloadChatPage() && webviewInitializer.isLocalWindowsChat();
+    }
+
+    void recoverChatInCompatibilityMode() {
+        if (canRecoverChatInCompatibilityMode()) {
+            webviewInitializer.recoverInCompatibilityMode();
+        }
     }
 
     /** Reload only the selected page. The backend session continues and replays on frontend_ready. */
@@ -1554,6 +1582,10 @@ public class ClaudeChatWindow {
         if (observedNativeSurfaceComponent == nextComponent) {
             return;
         }
+        if (osrResizeNotifier != null) {
+            osrResizeNotifier.stop();
+            osrResizeNotifier = null;
+        }
         if (observedNativeSurfaceComponent != null) {
             if (observedNativeSurfaceComponent != observedBrowserComponent) {
                 observedNativeSurfaceComponent.removeComponentListener(surfaceRefreshComponentListener);
@@ -1566,6 +1598,12 @@ public class ClaudeChatWindow {
                 observedNativeSurfaceComponent.addComponentListener(surfaceRefreshComponentListener);
             }
             observedNativeSurfaceComponent.addHierarchyListener(surfaceRefreshHierarchyListener);
+            JBCefBrowser owner = browser;
+            if (usesLocalOsrSurface(owner)) {
+                osrResizeNotifier = new OsrResizeNotifier(nextComponent,
+                        () -> !disposed && frontendReady && browser == owner && isWebviewActive(),
+                        () -> JBCefBrowserFactory.notifyChatOsrResize(owner));
+            }
         }
     }
 
@@ -2766,6 +2804,21 @@ public class ClaudeChatWindow {
             };
             this.claudeSDKBridge.addDaemonEventListener(this.titleEventListener);
         }
+        if (this.codexSteerEventListener == null && this.codexSDKBridge != null) {
+            this.codexSteerEventListener = (event, data) -> {
+                ClaudeSession target = this.session;
+                if (!"steer_result".equals(event) || !isSteerResultForSession(target, data)
+                        || !isTerminalSteerStatus(data) || !target.settleCodexSteer(data)) {
+                    return;
+                }
+                ApplicationManager.getApplication().invokeLater(() -> {
+                    if (!disposed && this.session == target && isSteerResultForSession(target, data)) {
+                        callJavaScript("onSteerReceipt", JsUtils.escapeJs(data.toString()));
+                    }
+                });
+            };
+            this.codexSDKBridge.addSteerEventListener(this.codexSteerEventListener);
+        }
 
         persistTabSessionState();
     }
@@ -2889,7 +2942,11 @@ public class ClaudeChatWindow {
      * @return true when the receipt names the current Claude session
      */
     static boolean isSteerResultForSession(ClaudeSession current, JsonObject data) {
-        if (current == null || !"claude".equals(current.getProvider()) || data == null) {
+        if (current == null || data == null) {
+            return false;
+        }
+        String provider = current.getProvider();
+        if (!"claude".equals(provider) && !"codex".equals(provider)) {
             return false;
         }
         JsonElement sessionId = data.get("sessionId");
@@ -3184,12 +3241,35 @@ public class ClaudeChatWindow {
         ClaudeSDKToolWindow.registerWindow(project, this);
     }
 
-    private void interruptDueToPermissionDenial() {
-        this.session.interrupt().thenRun(() -> ApplicationManager.getApplication().invokeLater(() -> {
-            callJavaScript("onPermissionDenied");
-            callJavaScript("onStreamEnd");
-            callJavaScript("showLoading", "false");
-            com.github.claudecodegui.notifications.ClaudeNotifier.clearStatus(project);
+    private void interruptDueToPermissionDenial(ClaudeSession owner) {
+        interruptDeniedTurn(owner, () -> !disposed && session == owner,
+                task -> ApplicationManager.getApplication().invokeLater(task), () -> {
+                    callJavaScript("onPermissionDenied");
+                    callJavaScript("onStreamEnd");
+                    callJavaScript("showLoading", "false");
+                    com.github.claudecodegui.notifications.ClaudeNotifier.clearStatus(project);
+                });
+    }
+
+    static void interruptDeniedTurn(ClaudeSession owner, BooleanSupplier currentSession,
+                                    Consumer<Runnable> schedule, Runnable publish) {
+        SessionState state = owner.getState();
+        Object turn;
+        CompletableFuture<Void> interrupted;
+        synchronized (state.getMessageStateLock()) {
+            if (!currentSession.getAsBoolean()) {
+                return;
+            }
+            turn = state.getTurnOwner();
+            interrupted = owner.interrupt();
+        }
+        interrupted.thenRun(() -> schedule.accept(() -> {
+            // A queued send can already own this window when the interrupt reaches the EDT.
+            synchronized (state.getMessageStateLock()) {
+                if (currentSession.getAsBoolean() && state.isCurrentTurn(turn)) {
+                    publish.run();
+                }
+            }
         }));
     }
 
@@ -3480,6 +3560,10 @@ public class ClaudeChatWindow {
         Disposer.dispose(safetyAlarmDisposable);
         if (sessionCallbackAdapter != null) {
             sessionCallbackAdapter.dispose();
+        }
+        if (codexSteerEventListener != null && codexSDKBridge != null) {
+            codexSDKBridge.removeSteerEventListener(codexSteerEventListener);
+            codexSteerEventListener = null;
         }
         if (titleEventListener != null && claudeSDKBridge != null) {
             try {
@@ -3964,7 +4048,12 @@ public class ClaudeChatWindow {
 
             @Override
             public void interruptDueToPermissionDenial() {
-                ClaudeChatWindow.this.interruptDueToPermissionDenial();
+                interruptDueToPermissionDenial(session);
+            }
+
+            @Override
+            public void interruptDueToPermissionDenial(ClaudeSession owner) {
+                ClaudeChatWindow.this.interruptDueToPermissionDenial(owner);
             }
 
             @Override

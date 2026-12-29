@@ -473,6 +473,7 @@ final class WebviewEventQueue<T> {
         classes.put("onContentDelta", EnumSet.of(EventClass.DELTA));
         classes.put("onThinkingDelta", EnumSet.of(EventClass.DELTA));
         classes.put("updateStatus", EnumSet.of(EventClass.LATEST_ONLY, EventClass.DISPOSABLE));
+        classes.put("onSendPreflightResult", EnumSet.of(EventClass.LIFECYCLE, EventClass.CRITICAL, EventClass.UNLOSSABLE));
         classes.put("showLoading", EnumSet.of(EventClass.LATEST_ONLY));
         classes.put("showThinkingStatus", EnumSet.of(EventClass.LATEST_ONLY));
         classes.put("setSessionId", EnumSet.of(EventClass.LATEST_ONLY));
@@ -497,6 +498,9 @@ final class WebviewEventQueue<T> {
         // at every level, including the recovery overflow ceiling.
         classes.put("onSteerReceipt", EnumSet.of(
                 EventClass.CRITICAL, EventClass.LIFECYCLE, EventClass.UNLOSSABLE));
+        // A replayed plan stays busy until its matching control reply, even without a stream.
+        classes.put("onCodexInteractionResponse", EnumSet.of(
+                EventClass.CRITICAL, EventClass.LIFECYCLE, EventClass.UNLOSSABLE));
         classes.put("onClaudeFollowUpActivity", EnumSet.of(EventClass.CRITICAL, EventClass.LIFECYCLE));
         // A page is meaningful only when every slice arrives. Keep its slices
         // together under backpressure, then drain them within the script limit.
@@ -515,6 +519,13 @@ final class WebviewEventQueue<T> {
             // classified by shape: it splits a batch, and it is never the event
             // dropped to make room for another.
             return eventClass == EventClass.RESET_BOUNDARY || eventClass == EventClass.LIFECYCLE;
+        }
+        // Only a correlated preflight rejection settles a pending submission.
+        // Ordinary error toasts keep their existing backpressure policy.
+        if ("addErrorMessage".equals(call.functionName) && call.args.length == 2
+                && call.args[1] != null && !call.args[1].isBlank()) {
+            return eventClass == EventClass.LIFECYCLE || eventClass == EventClass.CRITICAL
+                    || eventClass == EventClass.UNLOSSABLE;
         }
         Set<EventClass> classes = EVENT_CLASSES.get(call.functionName);
         return classes != null && classes.contains(eventClass);
