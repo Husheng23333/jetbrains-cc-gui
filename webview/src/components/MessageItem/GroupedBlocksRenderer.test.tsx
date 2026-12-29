@@ -127,6 +127,31 @@ describe('GroupedBlocksRenderer shared CLI collapse preferences', () => {
 
   const providers = ['claude', 'codex', 'grok', 'kimi', 'opencode', 'pi', 'omp', 'dsh', 'gemini', 'minimax', 'zcode'];
 
+  it('collapses a command group followed by text without overriding manual expansion', () => {
+    bashGroupCollapsePreference.set(false);
+    const { container } = renderGroups('claude', [
+      { type: 'tool_use', id: 'command', name: 'Bash', input: { command: 'pwd' } },
+      { type: 'text', text: '完成' },
+    ]);
+    const summary = container.querySelector('.activity-summary')!;
+    expect(summary.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(summary);
+    expect(summary.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('collapses an edit group followed by text without overriding manual expansion', () => {
+    editGroupCollapsePreference.set(false);
+    const { container } = renderGroups('claude', [
+      { type: 'tool_use', id: 'edit-1', name: 'Edit', input: { file_path: '/one.ts', old_string: 'a', new_string: 'b' } },
+      { type: 'tool_use', id: 'edit-2', name: 'Edit', input: { file_path: '/two.ts', old_string: 'a', new_string: 'b' } },
+      { type: 'text', text: '完成' },
+    ]);
+    const summary = container.querySelector('.edit-group-header')!;
+    expect(summary.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(summary);
+    expect(summary.getAttribute('aria-expanded')).toBe('true');
+  });
+
   it.each(providers)('uses the command preference for %s command groups', (provider) => {
     bashGroupCollapsePreference.set(true);
     const blocks: ClaudeContentBlock[] = [

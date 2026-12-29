@@ -171,7 +171,8 @@ export const GroupedBlocksRenderer = memo(function GroupedBlocksRenderer({
   onNavigateToDependencySettings,
 }: GroupedBlocksRendererProps) {
   const keys = new Set<string>();
-  const latest = followActivity ? groupedBlocks.filter(group => group.type === 'activity' || group.type === 'edit_group').at(-1) : undefined;
+  // 只自动展开末尾分组；后续出现非同类内容时收起，手动选择由各分组保留。
+  const latest = followActivity ? groupedBlocks.at(-1) : undefined;
   if (message.type === 'error') {
     if (isProviderNotConfigured) {
       return (

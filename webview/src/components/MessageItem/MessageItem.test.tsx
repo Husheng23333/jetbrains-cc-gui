@@ -665,6 +665,21 @@ describe('MessageItem thinking auto-collapse', () => {
     expect(thinkingBlock?.getAttribute('data-thinking-expanded')).toBe('true');
   });
 
+  it.each([false, true])('expands a trailing thinking snapshot with streaming=%s', (streamingActive) => {
+    const { container } = renderMessageItem(buildMessage([
+      { type: 'thinking', thinking: '推理内容' },
+    ]), { streamingActive, isLast: false, currentProvider: 'claude' });
+    expect(container.querySelector('[data-testid="content-block-thinking"]')?.getAttribute('data-thinking-expanded')).toBe('true');
+  });
+
+  it('keeps a historical thinking block collapsed when followed by text', () => {
+    const { container } = renderMessageItem(buildMessage([
+      { type: 'thinking', thinking: '推理内容' },
+      { type: 'text', text: '正式回答' },
+    ]));
+    expect(container.querySelector('[data-testid="content-block-thinking"]')?.getAttribute('data-thinking-expanded')).toBe('false');
+  });
+
   it('collapses the streaming thinking block once text content arrives after it', () => {
     const message = buildMessage([
       { type: 'thinking', thinking: '推理内容' } as ClaudeContentBlock,
@@ -677,10 +692,10 @@ describe('MessageItem thinking auto-collapse', () => {
     expect(thinkingBlock?.getAttribute('data-thinking-expanded')).toBe('false');
   });
 
-  it('collapses the streaming thinking block once a tool call arrives after it', () => {
+  it.each(['Bash', 'Edit', 'custom_tool'])('collapses the streaming thinking block once %s arrives after it', (name) => {
     const message = buildMessage([
       { type: 'thinking', thinking: '推理内容' } as ClaudeContentBlock,
-      { type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'ls' } } as ClaudeContentBlock,
+      { type: 'tool_use', id: 'tool-1', name, input: { command: 'ls', file_path: '/one.ts', old_string: 'a', new_string: 'b' } } as ClaudeContentBlock,
     ]);
 
     const { container } = renderMessageItem(message, { streamingActive: true, isLast: true });

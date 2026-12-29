@@ -72,28 +72,8 @@ export const MessageItem = memo(function MessageItem({
   const copyTimeoutRef = useRef<number | null>(null);
   const quoteTimeoutRef = useRef<number | null>(null);
 
-  // Manage thinking expansion state locally to avoid prop drilling and unnecessary re-renders
+  // 仅记录用户的手动选择，自动展开状态由当前可见内容决定。
   const [expandedThinking, setExpandedThinking] = useState<Record<number, boolean>>({});
-  // Track which thinking blocks were manually expanded by the user
-  const [manuallyExpandedThinking, setManuallyExpandedThinking] = useState<Record<number, boolean>>({});
-
-  const toggleThinking = useCallback((blockIndex: number) => {
-    const newExpanded = !expandedThinking[blockIndex];
-    setExpandedThinking((prev) => ({
-      ...prev,
-      [blockIndex]: !prev[blockIndex],
-    }));
-    // Mark this block as manually toggled by the user
-    setManuallyExpandedThinking((manualPrev) => ({
-      ...manualPrev,
-      [blockIndex]: newExpanded,
-    }));
-  }, [expandedThinking]);
-
-  const isThinkingExpanded = useCallback(
-    (blockIndex: number) => Boolean(expandedThinking[blockIndex]),
-    [expandedThinking]
-  );
 
   const isLastAssistantMessage = message.type === 'assistant' && isLast;
   const isMessageStreaming = streamingActive && isLastAssistantMessage;
@@ -199,61 +179,19 @@ export const MessageItem = memo(function MessageItem({
     return () => window.clearTimeout(timer);
   }, [isEmptyStreamingPlaceholder]);
 
-  // Auto-expand the latest thinking block during streaming — render-time
-  // adjustment keyed on the last thinking block index (same transitions the
-  // old effect produced, without the extra commit). The tracked index avoids
-  // overriding user interaction with the same block.
-  const thinkingIndices: number[] = [];
-  renderedBlocks.forEach((block, index) => {
-    if (block.type === 'thinking') thinkingIndices.push(index);
-  });
-  const lastThinkingIndex = thinkingIndices.length > 0
-    ? thinkingIndices[thinkingIndices.length - 1]
-    : -1;
-  const [lastAutoExpandedIndex, setLastAutoExpandedIndex] = useState(-1);
-  if (
-    isMessageStreaming &&
-    lastThinkingIndex !== -1 &&
-    lastThinkingIndex !== lastAutoExpandedIndex
-  ) {
-    setLastAutoExpandedIndex(lastThinkingIndex);
-    setExpandedThinking((prev) => {
-      const newState = { ...prev };
-      // Only collapse thinking blocks that were NOT manually expanded by the user
-      thinkingIndices.forEach((idx) => {
-        // Preserve manually expanded state
-        if (!manuallyExpandedThinking[idx]) {
-          newState[idx] = false;
-        }
-      });
-      // Auto-expand the latest one (unless user manually collapsed it)
-      if (!manuallyExpandedThinking[lastThinkingIndex] || prev[lastThinkingIndex] === undefined) {
-        newState[lastThinkingIndex] = true;
-      }
-      return newState;
-    });
-  }
-
-  // 流式思考后出现正文或工具调用时自动折叠，保留用户手动展开的状态。
-  useEffect(() => {
-    if (!isMessageStreaming) return;
-
-    let lastThinkingIndex = -1;
-    renderedBlocks.forEach((block, index) => {
-      if (block.type === 'thinking') lastThinkingIndex = index;
-    });
-    if (lastThinkingIndex < 0) return;
-
-    const hasContentAfter = renderedBlocks
-      .slice(lastThinkingIndex + 1)
-      .some((block) => block.type !== 'thinking');
-    if (!hasContentAfter) return;
-    if (manuallyExpandedThinking[lastThinkingIndex]) return;
-
-    setExpandedThinking((prev) =>
-      prev[lastThinkingIndex] ? { ...prev, [lastThinkingIndex]: false } : prev
-    );
-  }, [renderedBlocks, isMessageStreaming, manuallyExpandedThinking]);
+  // 末尾仍是思考时默认展开，不依赖流式标记，避免快照或消息位置变化导致始终收起。
+  const isThinkingExpanded = useCallback(
+    (blockIndex: number) => expandedThinking[blockIndex]
+      ?? (followActivity !== false && blockIndex === renderedBlocks.length - 1),
+    [expandedThinking, followActivity, renderedBlocks.length],
+  );
+  const toggleThinking = useCallback((blockIndex: number) => {
+    setExpandedThinking(prev => ({
+      ...prev,
+      [blockIndex]: !(prev[blockIndex]
+        ?? (followActivity !== false && blockIndex === renderedBlocks.length - 1)),
+    }));
+  }, [followActivity, renderedBlocks.length]);
 
   const groupedBlocks = useMemo(() => layout?.groups ?? groupBlocks(bubbleBlocks), [layout, bubbleBlocks]);
 

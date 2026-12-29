@@ -22,6 +22,8 @@ const text: ClaudeContentBlock = { type: 'text', text: 'Done' };
 const file = tool('r', 'Read', { file_path: '/src/App.vue:10-12' });
 const search = tool('w', 'webSearch', { query: 'some docs' });
 const image = tool('i', 'imageView', { path: '/out/demo.png' });
+const edit = tool('e', 'Edit', { file_path: '/src/one.ts', old_string: 'old', new_string: 'new' });
+const secondEdit = tool('e2', 'Edit', { file_path: '/src/two.ts', old_string: 'old', new_string: 'new' });
 const getContentBlocks = (m: ClaudeMessage) => typeof m.raw === 'object' && Array.isArray(m.raw.content)
   ? m.raw.content as ClaudeContentBlock[] : [];
 const t = ((key: string, opts?: { count: number }) => opts?.count ? opts.count + ' ' + key : key) as TFunction;
@@ -39,6 +41,28 @@ function Approval({ onClose }: { onClose: () => void }) {
 }
 
 describe('shared inline transcript', () => {
+  it.each([false, true])('follows thinking across message snapshots with streaming=%s', (live) => {
+    const thinking: ClaudeContentBlock = { type: 'thinking', thinking: '分析内容' };
+    const { container, rerender } = render(view([assistant(thinking)], 'claude', live));
+    const expanded = () => container.querySelector('.thinking-content')?.classList.contains('expanded');
+    expect(expanded()).toBe(true);
+
+    rerender(view([assistant(thinking), assistant(tool('hidden', 'update_plan'))], 'claude', live));
+    expect(expanded()).toBe(true);
+    rerender(view([assistant(thinking), assistant(text)], 'claude', live));
+    expect(expanded()).toBe(false);
+    fireEvent.click(container.querySelector('.thinking-header')!);
+    rerender(view([assistant(thinking), assistant(text, command)], 'claude', live));
+    expect(expanded()).toBe(true);
+  });
+
+  it('preserves a manually collapsed thinking block while its content grows', () => {
+    const { container, rerender } = render(view([assistant({ type: 'thinking', thinking: '分析内容' })], 'claude'));
+    fireEvent.click(container.querySelector('.thinking-header')!);
+    rerender(view([assistant({ type: 'thinking', thinking: '分析内容增加' })], 'claude'));
+    expect(container.querySelector('.thinking-content')?.classList.contains('expanded')).toBe(false);
+  });
+
   it.each([
     ['Bash', [assistant(search), assistant(command, text)]],
     ['Edit', [assistant(tool('e', 'Edit')), assistant(tool('c', 'Edit'), text)]],
@@ -75,7 +99,7 @@ describe('shared inline transcript', () => {
     expect(expanded()).toEqual(['true']);
     const body = [head, assistant(tool('p', 'update_plan')), assistant(search, file, image), assistant(text)];
     rerender(view(body, provider));
-    expect(expanded()).toEqual(['true']);
+    expect(expanded()).toEqual(['false']);
     expect(container.querySelectorAll('.activity-row')).toHaveLength(4);
     expect(container.textContent).toContain('List project');
     const next = [...body, assistant(tool('n', 'ReadFile', { path: 'Main.java' }))];
@@ -127,6 +151,93 @@ describe('shared inline transcript', () => {
     } finally {
       act(() => toolActivityExpandPreference.set(false));
     }
+  });
+
+  it.each([
+    ['text', text],
+    ['thinking', { type: 'thinking', thinking: '继续分析' } as ClaudeContentBlock],
+    ['standalone tool', tool('other', 'custom_tool')],
+  ])('collapses commands when %s arrives in the same or a later message', (_label, boundary) => {
+    const { container, rerender } = render(view([assistant(command)]));
+    const expanded = () => container.querySelector('.activity-summary')?.getAttribute('aria-expanded');
+    expect(expanded()).toBe('true');
+
+    rerender(view([assistant(command, boundary)]));
+    expect(expanded()).toBe('false');
+
+    rerender(view([assistant(command), assistant(boundary)]));
+    expect(expanded()).toBe('false');
+    rerender(view([assistant(command), assistant(boundary)], 'codex', false));
+    expect(expanded()).toBe('false');
+  });
+
+  it('keeps consecutive commands open and preserves manual expansion after later content', () => {
+    const { container, rerender } = render(view([assistant(command)]));
+    const expanded = () => Array.from(container.querySelectorAll('.activity-summary'), el => el.getAttribute('aria-expanded'));
+    const commands = assistant(command, tool('second', 'Bash', { command: 'ls' }));
+    rerender(view([commands]));
+    expect(expanded()).toEqual(['true']);
+    rerender(view([commands, assistant(text)]));
+    expect(expanded()).toEqual(['false']);
+
+    fireEvent.click(container.querySelector('.activity-summary')!);
+    rerender(view([commands, assistant(text, { type: 'thinking', thinking: '更多分析' })]));
+    expect(expanded()).toEqual(['true']);
+
+    rerender(view([commands, assistant(text, file)]));
+    expect(expanded()).toEqual(['true', 'true']);
+    rerender(view([commands, assistant(text, file)], 'different'));
+    expect(expanded()).toEqual(['false', 'true']);
+  });
+
+  it('does not collapse commands for hidden tools or empty text and thinking', () => {
+    const { container, rerender } = render(view([assistant(command)]));
+    rerender(view([assistant(command), assistant(tool('plan', 'update_plan'),
+      { type: 'text', text: '  ' }, { type: 'thinking', thinking: '', native: true, status: 'completed' })]));
+    expect(container.querySelector('.activity-summary')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it.each([
+    ['text', text],
+    ['thinking', { type: 'thinking', thinking: '继续分析' } as ClaudeContentBlock],
+    ['command', command],
+    ['standalone tool', tool('other', 'custom_tool')],
+  ])('collapses edits when %s arrives in the same or a later message', (_label, boundary) => {
+    const { container, rerender } = render(view([assistant(edit, secondEdit)]));
+    const expanded = () => container.querySelector('.edit-group-header')?.getAttribute('aria-expanded');
+    expect(expanded()).toBe('true');
+
+    rerender(view([assistant(edit, secondEdit, boundary)]));
+    expect(expanded()).toBe('false');
+    rerender(view([assistant(edit), assistant(secondEdit), assistant(boundary)]));
+    expect(expanded()).toBe('false');
+    rerender(view([assistant(edit), assistant(secondEdit), assistant(boundary)], 'codex', false));
+    expect(expanded()).toBe('false');
+  });
+
+  it('keeps consecutive edits open and preserves manual choices after later content', () => {
+    const { container, rerender } = render(view([assistant(edit)]));
+    rerender(view([assistant(edit), assistant(secondEdit)]));
+    const expanded = () => container.querySelector('.edit-group-header')?.getAttribute('aria-expanded');
+    expect(expanded()).toBe('true');
+    expect(container.querySelectorAll('.file-list-item')).toHaveLength(2);
+
+    rerender(view([assistant(edit), assistant(secondEdit), assistant(text)]));
+    expect(expanded()).toBe('false');
+    fireEvent.click(container.querySelector('.edit-group-header')!);
+    rerender(view([assistant(edit, secondEdit, text, command)]));
+    expect(expanded()).toBe('true');
+
+    fireEvent.click(container.querySelector('.edit-group-header')!);
+    rerender(view([assistant(edit, secondEdit, text, command, file)]));
+    expect(expanded()).toBe('false');
+  });
+
+  it('does not collapse edits for hidden tools or empty text and thinking', () => {
+    const { container, rerender } = render(view([assistant(edit, secondEdit)]));
+    rerender(view([assistant(edit), assistant(secondEdit), assistant(tool('plan', 'update_plan'),
+      { type: 'text', text: '  ' }, { type: 'thinking', thinking: '', native: true, status: 'completed' })]));
+    expect(container.querySelector('.edit-group-header')?.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('keeps unanswered calls of earlier groups running while the turn streams', () => {
